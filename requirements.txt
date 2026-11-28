@@ -1,0 +1,7 @@
+numpy
+opencv-python-headless
+pandas
+Pillow
+pytesseract
+streamlit>=1.34
+streamlit-drawable-canvas
