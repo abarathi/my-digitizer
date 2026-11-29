@@ -1,6 +1,7 @@
 import html
 import os
 import re
+from decimal import Decimal
 
 import cv2
 import numpy as np
@@ -23,8 +24,16 @@ def parse_axis_unit(label):
     return ", ".join(value for value in units if value)
 
 
-if os.environ.get("TESSERACT_CMD"):
-    pytesseract.pytesseract.tesseract_cmd = os.environ["TESSERACT_CMD"]
+tesseract_cmd = os.environ.get("TESSERACT_CMD", "tesseract")
+if tesseract_cmd == "tesseract" and os.name == "nt":
+    default_tesseract_cmd = os.path.join(
+        os.environ.get("ProgramFiles", r"C:\Program Files"),
+        "Tesseract-OCR",
+        "tesseract.exe",
+    )
+    if os.path.isfile(default_tesseract_cmd):
+        tesseract_cmd = default_tesseract_cmd
+pytesseract.pytesseract.tesseract_cmd = tesseract_cmd
 
 
 def parse_numeric_tick(text):
@@ -45,13 +54,27 @@ def deduplicate_ticks(ticks):
                 unique_ticks[-1] = tick
         else:
             unique_ticks.append(tick)
-    return [(position, value) for position, value, _ in unique_ticks]
+    return (
+        [(position, value) for position, value, _, _ in unique_ticks],
+        max((decimal_places for _, _, _, decimal_places in unique_ticks), default=0),
+    )
 
 
 def read_chart_axis_ticks(image, bounds):
     x0, y0, x1, y1 = bounds
+    ocr_scale = 2 if max(image.size) <= 3000 else 1
+    ocr_image = np.asarray(image.convert("L"))
+    if ocr_scale > 1:
+        ocr_image = cv2.resize(
+            ocr_image,
+            None,
+            fx=ocr_scale,
+            fy=ocr_scale,
+            interpolation=cv2.INTER_CUBIC,
+        )
+
     recognized = pytesseract.image_to_data(
-        image,
+        ocr_image,
         output_type=pytesseract.Output.DICT,
         config=(
             "--psm 11 "
@@ -65,6 +88,8 @@ def read_chart_axis_ticks(image, bounds):
         value = parse_numeric_tick(text)
         if value is None:
             continue
+        normalized_text = text.strip().replace("\u2212", "-").replace(",", "")
+        decimal_places = max(0, -Decimal(normalized_text).as_tuple().exponent)
         try:
             confidence = float(recognized["conf"][index])
         except ValueError:
@@ -76,9 +101,9 @@ def read_chart_axis_ticks(image, bounds):
         top = int(recognized["top"][index])
         width = int(recognized["width"][index])
         height = int(recognized["height"][index])
-        center_x = left + width / 2
-        center_y = top + height / 2
-        tick = (center_x, value, confidence)
+        center_x = (left + width / 2) / ocr_scale
+        center_y = (top + height / 2) / ocr_scale
+        tick = (center_x, value, confidence, decimal_places)
 
         if x0 <= center_x <= x1:
             if center_y > y1:
@@ -87,17 +112,26 @@ def read_chart_axis_ticks(image, bounds):
                 x_above.append(tick)
         if y0 <= center_y <= y1:
             if center_x < x0:
-                y_left.append((center_y, value, confidence))
+                y_left.append((center_y, value, confidence, decimal_places))
             elif center_x > x1:
-                y_right.append((center_y, value, confidence))
+                y_right.append((center_y, value, confidence, decimal_places))
 
-    x_ticks = deduplicate_ticks(
-        x_below if len(x_below) >= len(x_above) else x_above
-    )
-    y_ticks = deduplicate_ticks(
-        y_left if len(y_left) >= len(y_right) else y_right
-    )
-    return x_ticks, y_ticks
+    x_tick_candidates = x_below if len(x_below) >= len(x_above) else x_above
+    y_tick_candidates = y_left if len(y_left) >= len(y_right) else y_right
+    x_ticks, x_tick_decimals = deduplicate_ticks(x_tick_candidates)
+    y_ticks, y_tick_decimals = deduplicate_ticks(y_tick_candidates)
+    return x_ticks, y_ticks, x_tick_decimals, y_tick_decimals
+
+
+def round_data_points(dataset, x_decimals=None, y_decimals=None):
+    if dataset.empty:
+        return dataset
+
+    if x_decimals is not None:
+        dataset.iloc[:, 0] = dataset.iloc[:, 0].round(x_decimals)
+    if y_decimals is not None:
+        dataset.iloc[:, 1] = dataset.iloc[:, 1].round(y_decimals)
+    return dataset.drop_duplicates(ignore_index=True)
 
 
 def infer_axis_scale(ticks):
@@ -147,6 +181,12 @@ def axis_value(pixel, calibration):
     slope, intercept, scale = calibration
     value = slope * pixel + intercept
     return float(np.exp(value)) if scale == "Logarithmic" else float(value)
+
+
+def axis_pixel(value, calibration):
+    slope, intercept, scale = calibration
+    transformed_value = np.log(value) if scale == "Logarithmic" else value
+    return float((transformed_value - intercept) / slope)
 
 
 def get_plot_bounds(canvas_result, image_width, image_height):
@@ -256,8 +296,8 @@ def extract_dataset(
     x_calibration,
     y_calibration,
     pixel_area_scale,
-    component_merge_radius,
     bar_baseline=None,
+    line_point_count=None,
 ):
     x0, y0, x1, y1 = bounds
     region = np.asarray(
@@ -266,10 +306,11 @@ def extract_dataset(
 
     color = np.array(
         [int(selected_color[i:i + 2], 16) for i in (1, 3, 5)],
-        dtype=np.int16,
+        dtype=np.int32,
     )
-    difference = region.astype(np.int16) - color
-    mask = np.sqrt(np.sum(difference * difference, axis=2)) <= tolerance
+    difference = region.astype(np.int32) - color
+    squared_distance = np.sum(difference * difference, axis=2)
+    mask = squared_distance <= tolerance * tolerance
 
     _, region_width = mask.shape
 
@@ -282,24 +323,46 @@ def extract_dataset(
     points = []
 
     if plot_type == "Line":
-        for local_x in range(region_width):
-            matching_y = np.flatnonzero(mask[:, local_x])
-            if matching_y.size:
+        data_columns = np.flatnonzero(np.any(mask, axis=0))
+        if line_point_count is None:
+            for local_x in data_columns:
+                matching_y = np.flatnonzero(mask[:, local_x])
                 center_y = float(np.median(matching_y))
                 points.append((x_value(local_x), y_value(center_y)))
+        elif data_columns.size:
+            center_y_values = np.array(
+                [
+                    np.median(np.flatnonzero(mask[:, local_x]))
+                    for local_x in data_columns
+                ],
+                dtype=float,
+            )
+            first_x = x_value(float(data_columns[0]))
+            last_x = x_value(float(data_columns[-1]))
+            target_x_values = np.linspace(
+                first_x,
+                last_x,
+                line_point_count,
+            )
+            target_local_x = np.array(
+                [
+                    axis_pixel(value, x_calibration) - x0
+                    for value in target_x_values
+                ],
+                dtype=float,
+            )
+            target_y = np.interp(
+                target_local_x,
+                data_columns,
+                center_y_values,
+            )
+            points.extend(
+                (float(x), y_value(float(y)))
+                for x, y in zip(target_x_values, target_y)
+            )
     elif plot_type == "Scatter":
-        kernel_size = component_merge_radius * 2 + 1
-        kernel = cv2.getStructuringElement(
-            cv2.MORPH_ELLIPSE,
-            (kernel_size, kernel_size),
-        )
-        merged_mask = cv2.morphologyEx(
-            mask.astype(np.uint8),
-            cv2.MORPH_CLOSE,
-            kernel,
-        )
         count, labels, _, _ = cv2.connectedComponentsWithStats(
-            merged_mask,
+            mask.astype(np.uint8),
             connectivity=8,
         )
 
@@ -469,10 +532,6 @@ if uploaded_file is not None:
     pixel_scale_x = source_image.width / image.width
     pixel_scale_y = source_image.height / image.height
     pixel_area_scale = pixel_scale_x * pixel_scale_y
-    component_merge_radius = max(
-        1,
-        int(np.ceil(max(pixel_scale_x, pixel_scale_y) / 2)),
-    )
 
     st.success(f"Uploaded: {uploaded_file.name}")
     st.subheader("Axis labels")
@@ -498,6 +557,20 @@ if uploaded_file is not None:
         st.session_state.axis_ocr_signature = None
 
     plot_type = st.selectbox("Plot type", ["Line", "Scatter", "Bar"])
+    line_point_count = None
+    if plot_type == "Line":
+        line_point_count = st.number_input(
+            "Number of line data points",
+            min_value=2,
+            max_value=1000,
+            value=100,
+            step=1,
+            key="line_data_point_count",
+        )
+        st.caption(
+            "Samples are evenly spaced across the calibrated X range; "
+            "Y values are interpolated along the detected line."
+        )
     tolerance = st.slider("Color matching tolerance", 0, 100, 20)
     min_component_area = st.slider(
         "Minimum point/bar area (display pixels)",
@@ -507,19 +580,95 @@ if uploaded_file is not None:
     )
 
     st.subheader("Axis calibration")
-    st.caption("After marking the plot area, read its numeric tick labels with local OCR.")
+    calibration_method = st.selectbox(
+        "Calibration method",
+        ["Automatic OCR", "Manual input"],
+    )
+    x_scale_options = (
+        ["Auto-detect", "Linear", "Logarithmic"]
+        if calibration_method == "Automatic OCR"
+        else ["Linear", "Logarithmic"]
+    )
+    scale_key_suffix = (
+        "ocr" if calibration_method == "Automatic OCR" else "manual"
+    )
     x_range, y_range = st.columns(2)
     with x_range:
         x_scale_choice = st.selectbox(
             "X scale",
-            ["Auto-detect", "Linear", "Logarithmic"],
-            key="x_scale_choice",
+            x_scale_options,
+            key=f"x_scale_choice_{scale_key_suffix}",
         )
     with y_range:
         y_scale_choice = st.selectbox(
             "Y scale",
-            ["Auto-detect", "Linear", "Logarithmic"],
-            key="y_scale_choice",
+            x_scale_options,
+            key=f"y_scale_choice_{scale_key_suffix}",
+        )
+
+    x_min = x_max = y_min = y_max = None
+    if calibration_method == "Manual input":
+        st.caption(
+            "Enter the axis values at the plot rectangle edges. "
+            "Y minimum is at the bottom; Y maximum is at the top."
+        )
+        x_values, y_values = st.columns(2)
+        with x_values:
+            x_min = st.number_input(
+                "X-axis minimum (left)",
+                value=0.0,
+                format="%.10g",
+                key="manual_x_min",
+            )
+            x_max = st.number_input(
+                "X-axis maximum (right)",
+                value=1.0,
+                format="%.10g",
+                key="manual_x_max",
+            )
+        with y_values:
+            y_min = st.number_input(
+                "Y-axis minimum (bottom)",
+                value=0.0,
+                format="%.10g",
+                key="manual_y_min",
+            )
+            y_max = st.number_input(
+                "Y-axis maximum (top)",
+                value=1.0,
+                format="%.10g",
+                key="manual_y_max",
+            )
+    st.subheader("Data point rounding")
+    rounding_mode = st.selectbox(
+        "Rounding precision",
+        ["Automatic", "Manual decimal places"],
+    )
+    x_manual_decimals = y_manual_decimals = None
+    if rounding_mode == "Manual decimal places":
+        x_rounding, y_rounding = st.columns(2)
+        with x_rounding:
+            x_manual_decimals = st.number_input(
+                "X decimal places",
+                min_value=0,
+                max_value=10,
+                value=2,
+                step=1,
+                key="x_manual_decimal_places",
+            )
+        with y_rounding:
+            y_manual_decimals = st.number_input(
+                "Y decimal places",
+                min_value=0,
+                max_value=10,
+                value=2,
+                step=1,
+                key="y_manual_decimal_places",
+            )
+    else:
+        st.caption(
+            "Automatic rounding uses one fewer decimal place than OCR tick "
+            "labels; manual axis calibration keeps full precision."
         )
 
     bar_baseline = None
@@ -555,9 +704,18 @@ if uploaded_file is not None:
         st.session_state.axis_ocr_result = None
 
     ocr_error = None
-    if bounds is not None and st.button("Read chart axes with OCR"):
+    if (
+        bounds is not None
+        and calibration_method == "Automatic OCR"
+        and st.button("Read chart axes with OCR")
+    ):
         try:
-            x_ticks, y_ticks = read_chart_axis_ticks(source_image, bounds)
+            (
+                x_ticks,
+                y_ticks,
+                x_tick_decimals,
+                y_tick_decimals,
+            ) = read_chart_axis_ticks(source_image, bounds)
         except pytesseract.TesseractNotFoundError:
             ocr_error = (
                 "Tesseract OCR is not installed or not on PATH. Install it "
@@ -577,6 +735,8 @@ if uploaded_file is not None:
                 st.session_state.axis_ocr_result = {
                     "x_ticks": x_ticks,
                     "y_ticks": y_ticks,
+                    "x_tick_decimals": x_tick_decimals,
+                    "y_tick_decimals": y_tick_decimals,
                 }
 
     if ocr_error:
@@ -587,7 +747,11 @@ if uploaded_file is not None:
     y_calibration = None
     x_scale = None
     y_scale = None
-    if axis_ocr_result is not None:
+    calibration_error = None
+    if (
+        calibration_method == "Automatic OCR"
+        and axis_ocr_result is not None
+    ):
         recognized_ticks = [
             {"Axis": axis, "Pixel": round(pixel, 1), "Value": value}
             for axis, ticks in (
@@ -637,6 +801,31 @@ if uploaded_file is not None:
             f"Detected scales — X: {detected_x_scale}; Y: {detected_y_scale}. "
             "Edit any misread tick values before extraction."
         )
+    elif calibration_method == "Manual input" and bounds is not None:
+        x0, y0, x1, y1 = bounds
+        x_scale = x_scale_choice
+        y_scale = y_scale_choice
+        if x_min >= x_max:
+            calibration_error = "X-axis minimum must be less than its maximum."
+        elif y_min >= y_max:
+            calibration_error = "Y-axis minimum must be less than its maximum."
+        elif x_scale == "Logarithmic" and x_min <= 0:
+            calibration_error = (
+                "X-axis values must be positive for a logarithmic scale."
+            )
+        elif y_scale == "Logarithmic" and y_min <= 0:
+            calibration_error = (
+                "Y-axis values must be positive for a logarithmic scale."
+            )
+        else:
+            x_calibration = fit_axis_calibration(
+                [(x0, x_min), (x1, x_max)],
+                x_scale,
+            )
+            y_calibration = fit_axis_calibration(
+                [(y1, y_min), (y0, y_max)],
+                y_scale,
+            )
 
     with st.expander("Pick data color from chart"):
         st.caption("Click the chart's data color, then choose Use sampled color.")
@@ -670,13 +859,18 @@ if uploaded_file is not None:
 
     if bounds is None:
         st.info("Draw a rectangle around the graph’s plot area to extract data.")
-    elif axis_ocr_result is None:
+    elif (
+        calibration_method == "Automatic OCR"
+        and axis_ocr_result is None
+    ):
         if not ocr_error:
             st.info("Select Read chart axes with OCR to calibrate the axes.")
+    elif calibration_error:
+        st.error(calibration_error)
     elif x_calibration is None or y_calibration is None:
         st.error(
-            "The recognized tick values are inconsistent or cannot be used "
-            "for calibration. Check the detected values and scale."
+            "The axis values are inconsistent or cannot be used for "
+            "calibration. Check the values and selected scale."
         )
     elif (
         plot_type == "Bar"
@@ -699,8 +893,27 @@ if uploaded_file is not None:
             x_calibration=x_calibration,
             y_calibration=y_calibration,
             pixel_area_scale=pixel_area_scale,
-            component_merge_radius=component_merge_radius,
             bar_baseline=bar_baseline,
+            line_point_count=line_point_count,
+        )
+        if rounding_mode == "Manual decimal places":
+            x_decimals = int(x_manual_decimals)
+            y_decimals = int(y_manual_decimals)
+        elif calibration_method == "Automatic OCR":
+            x_decimals = max(
+                0,
+                (axis_ocr_result or {}).get("x_tick_decimals", 0) - 1,
+            )
+            y_decimals = max(
+                0,
+                (axis_ocr_result or {}).get("y_tick_decimals", 0) - 1,
+            )
+        else:
+            x_decimals = y_decimals = None
+        dataset = round_data_points(
+            dataset,
+            x_decimals,
+            y_decimals,
         )
 
         if dataset.empty:
