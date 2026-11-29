@@ -1692,7 +1692,154 @@ if uploaded_file is not None:
         ):
             current_dataset = st.session_state.current_dataset
             if current_dataset is None:
-                st.warning("No valid dataset is ready to review.")
+                readiness_issues = []
+                if bounds is None:
+                    readiness_issues.append(
+                        "Draw graph bounds around the plot area."
+                    )
+                if (
+                    calibration_method == "Automatic OCR"
+                    and axis_ocr_result is None
+                ):
+                    readiness_issues.append(
+                        ocr_error
+                        or "Run OCR to detect the axis values."
+                    )
+                if calibration_error:
+                    readiness_issues.append(calibration_error)
+                elif x_calibration is None or y_calibration is None:
+                    readiness_issues.append(
+                        "Complete valid X- and Y-axis calibration."
+                    )
+                if (
+                    plot_type == "Bar"
+                    and y_scale == "Logarithmic"
+                    and bar_baseline <= 0
+                ):
+                    readiness_issues.append(
+                        "Enter a positive baseline for a logarithmic Y axis."
+                    )
+                if not dataset_name.strip():
+                    readiness_issues.append("Enter a dataset name.")
+
+                calibration_ready = (
+                    bounds is not None
+                    and not calibration_error
+                    and x_calibration is not None
+                    and y_calibration is not None
+                    and not (
+                        calibration_method == "Automatic OCR"
+                        and axis_ocr_result is None
+                    )
+                    and not (
+                        plot_type == "Bar"
+                        and y_scale == "Logarithmic"
+                        and bar_baseline <= 0
+                    )
+                )
+                if plot_type == "Scatter" and bounds is not None:
+                    selected_points = (
+                        st.session_state.selected_scatter_points
+                    )
+                    in_bounds_points = [
+                        point
+                        for point in selected_points
+                        if (
+                            bounds[0] <= point[0] <= bounds[2]
+                            and bounds[1] <= point[1] <= bounds[3]
+                        )
+                    ]
+                    if not in_bounds_points:
+                        if selected_points:
+                            readiness_issues.append(
+                                "All selected Scatter points are outside the "
+                                "graph bounds. Select at least one point "
+                                "inside them."
+                            )
+                        else:
+                            readiness_issues.append(
+                                "Select at least one Scatter point in the "
+                                "Axis calibration tab."
+                            )
+                elif plot_type == "Line":
+                    seed_point = st.session_state.selected_line_seed_point
+                    if seed_point is None:
+                        readiness_issues.append(
+                            "Choose the line color, then click a point on the "
+                            "line in the Axis calibration tab."
+                        )
+                    elif bounds is not None and not (
+                        bounds[0] <= seed_point[0] <= bounds[2]
+                        and bounds[1] <= seed_point[1] <= bounds[3]
+                    ):
+                        readiness_issues.append(
+                            "The selected line point is outside the graph "
+                            "bounds. Click the line inside the bounds."
+                        )
+                    elif bounds is not None:
+                        line_mask = create_connected_color_mask(
+                            source_image,
+                            bounds,
+                            selected_color,
+                            tolerance,
+                            seed_point,
+                        )
+                        if not np.any(line_mask):
+                            readiness_issues.append(
+                                "No pixels near the selected point match the "
+                                "chosen line color and tolerance. Sample the "
+                                "line color again or increase the color "
+                                "matching tolerance."
+                            )
+                elif plot_type == "Bar" and bounds is not None:
+                    bar_mask = create_color_mask(
+                        source_image,
+                        bounds,
+                        selected_color,
+                        tolerance,
+                    )
+                    if not np.any(bar_mask):
+                        readiness_issues.append(
+                            "No pixels inside the graph bounds match the "
+                            "selected data color and tolerance."
+                        )
+                    elif calibration_ready:
+                        bar_dataset = extract_dataset(
+                            image=source_image,
+                            bounds=bounds,
+                            plot_type=plot_type,
+                            selected_color=selected_color,
+                            tolerance=tolerance,
+                            x_axis_label=x_axis_label,
+                            y_axis_label=y_axis_label,
+                            min_component_area=min_component_area,
+                            x_calibration=x_calibration,
+                            y_calibration=y_calibration,
+                            pixel_area_scale=pixel_area_scale,
+                            bar_baseline=bar_baseline,
+                            line_point_count=line_point_count,
+                            color_mask=bar_mask,
+                        )
+                        if bar_dataset.empty:
+                            readiness_issues.append(
+                                "Matching pixels were found, but no bar met "
+                                "the minimum point/bar area. Lower that "
+                                "threshold or check the selected color."
+                            )
+
+                if readiness_issues:
+                    st.error("Dataset isn't ready to review:")
+                    st.markdown(
+                        "\n".join(
+                            f"- {issue}" for issue in readiness_issues
+                        )
+                    )
+                else:
+                    st.error(
+                        "No extracted dataset is available. Check the "
+                        "extraction status in the Dataset + augmented graph "
+                        "tab."
+                    )
             else:
                 st.session_state.pending_dataset = {
                     "name": current_dataset["name"],

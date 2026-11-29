@@ -32,13 +32,14 @@ choose one before reviewing a dataset. Use the top
 select the data color, calibrate the axes, and review and confirm the dataset;
 the axis calibration controls and OCR action appear below color sampling and
 above dataset review. The review section contains an editable dataset name and
-an expandable dataset table. Use **Dataset + augmented graph** to inspect and
-edit extracted points; its augmented graph overlays the current and saved
-datasets, each using its selected chart color. Draw a rectangle around the plot
-area, then choose **Automatic OCR** to detect numeric tick labels or
-**Manual input** to enter the axis minimum and maximum values. Manual Y
-minimum/maximum correspond to
-the bottom/top plot edges. OCR runs locally. Check the detected tick table and
+an expandable dataset table. If extraction is not ready, it lists the missing
+setup steps or data-selection issues to resolve. Use **Dataset + augmented
+graph** to inspect and edit extracted points; its augmented graph overlays the
+current and saved datasets, each using its selected chart color. Draw a
+rectangle around the plot area, then choose **Automatic OCR** to detect numeric
+tick labels, or **Manual input** to enter the axis minimum and maximum values.
+Manual Y minimum/maximum correspond to the bottom/top plot edges. OCR runs
+locally. Check the detected tick table and
 correct any misread values; override the automatically inferred axis scale if
 needed. Precision settings apply equally to automatic OCR and manual axis
 calibration.
