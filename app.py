@@ -15,6 +15,7 @@ from streamlit_drawable_canvas import st_canvas
 
 AUTO_SIGNIFICANT_FIGURES = 4
 MAX_DESKEW_ANGLE = 10.0
+AXIS_POINT_BOUNDS_TOLERANCE = 0.05
 
 POINT_SELECTION_WHEEL_ZOOM_JS = """
 export default function(component) {
@@ -511,11 +512,16 @@ def line_points_outside_x_calibration_range(line_points, axis_points):
 
 def axis_points_outside_bounds(axis_points, bounds):
     x0, y0, x1, y1 = bounds
+    x_tolerance = (x1 - x0) * AXIS_POINT_BOUNDS_TOLERANCE
+    y_tolerance = (y1 - y0) * AXIS_POINT_BOUNDS_TOLERANCE
     axis_point_names = ("Origin", "X-axis end", "Y-axis end")
     return [
         (name, point)
         for name, point in zip(axis_point_names, axis_points)
-        if not (x0 <= point[0] <= x1 and y0 <= point[1] <= y1)
+        if not (
+            x0 - x_tolerance <= point[0] <= x1 + x_tolerance
+            and y0 - y_tolerance <= point[1] <= y1 + y_tolerance
+        )
     ]
 
 
@@ -1148,7 +1154,8 @@ if uploaded_file is not None:
                     for name, point in outside_axis_points
                 )
                 calibration_error = (
-                    f"Axis point(s) outside graph bounds: {details}."
+                    "Axis point(s) outside graph bounds "
+                    f"(5% tolerance): {details}."
                 )
             elif x_scale == "Logarithmic" and min(
                 origin_x_value,
@@ -1232,15 +1239,17 @@ if uploaded_file is not None:
                     overflow: visible !important;
                     z-index: 2;
                 }}
+                .st-key-point_selection_vertical_pan [data-testid="stElementContainer"] {{
+                    position: relative;
+                    height: {image.height}px !important;
+                    min-height: {image.height}px !important;
+                }}
                 .st-key-point_selection_vertical_pan [data-testid="stSlider"] {{
                     position: absolute;
                     top: 50% !important;
                     left: 50% !important;
                     width: {image.height}px !important;
-                    transform: translate(
-                        -50%,
-                        calc(-50% + {image.height / 2}px)
-                    ) rotate(-90deg);
+                    transform: translate(-50%, -50%) rotate(-90deg);
                     transform-origin: center;
                 }}
                 </style>

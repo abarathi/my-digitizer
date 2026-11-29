@@ -30,9 +30,10 @@ chart color.
 Draw a rectangle around the plot area, then click the origin, the X-axis end,
 and the Y-axis end in that order. Enter the X and Y values at the origin, the X
 value at the X-axis end, and the Y value at the Y-axis end. Choose linear or
-logarithmic scale separately for each axis. All three marked points must be
-inside the graph bounds. The color picker only changes how the dataset appears
-on the augmented graph; it does not affect extraction. Data previews and the
+logarithmic scale separately for each axis. Axis calibration points may be up
+to 5% of the graph-bounds width or height beyond the corresponding edge. The
+color picker only changes how the dataset appears on the augmented graph; it
+does not affect extraction. Data previews and the
 augmented graph use the calibrated axis-value ranges.
 
 For Line plots, click each node in the selection canvas. Every selected node
