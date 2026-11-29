@@ -26,34 +26,50 @@ Run the app from the same PowerShell window:
 ```
 
 After uploading an image, open **Graph settings** in the left sidebar to set
-axis labels, plot type, sampling, and rounding. Use the top
+the plot type, axis labels, sampling, and rounding. Plot type starts unselected;
+choose one before reviewing a dataset. Use the top
 **Axis calibration + graph bounds + color picker** tab to mark the plot area,
 select the data color, calibrate the axes, and review and confirm the dataset;
 the axis calibration controls and OCR action appear below color sampling and
-above dataset review. Use **Dataset + augmented graph** to inspect and edit
-extracted points. Its interactive graph appears above the dataset tables. Draw
-a rectangle around the plot area, then choose **Automatic OCR** to detect
-numeric tick labels or **Manual input** to enter the axis minimum and maximum
-values. Manual Y minimum/maximum correspond to
+above dataset review. The review section contains an editable dataset name and
+an expandable dataset table. Use **Dataset + augmented graph** to inspect and
+edit extracted points; its augmented graph overlays the current and saved
+datasets, each using its selected chart color. Draw a rectangle around the plot
+area, then choose **Automatic OCR** to detect numeric tick labels or
+**Manual input** to enter the axis minimum and maximum values. Manual Y
+minimum/maximum correspond to
 the bottom/top plot edges. OCR runs locally. Check the detected tick table and
 correct any misread values; override the automatically inferred axis scale if
 needed. Precision settings apply equally to automatic OCR and manual axis
 calibration.
-For line plots, choose 2–1000 output points sampled evenly across the calibrated
-X range; Y values are interpolated between detected line pixels. The line
-point editor lets you add or delete individual rows to adjust the point count.
-Added or edited points must be within 1% of the plot height from the detected
-line and inside its X range.
+For Line plots, choose the line color with the color picker, then click the line
+in the selection canvas. The app follows matching pixels across gaps up to 10
+pixels and samples 2–100 output points evenly across the calibrated X range.
 Canvases display the full chart scaled to fit, while extraction uses the original
-image resolution. Use **Pick data color from chart** to choose the series
-color. **Automatic** precision truncates X and Y to three significant figures;
+image resolution. The app automatically corrects detected image tilts up to 10°
+and preserves the full image without cropping its corners. After uploading an
+image, the point-selection canvas appears in the **Axis calibration +
+graph bounds + color picker** tab by default. For Scatter plots, click the
+center of every point to include it, then choose Scatter in Graph settings to
+use those selections. Keep the graph-bounds rectangle for calibration; clicks
+outside it are ignored.
+Scroll over the selection canvas to zoom in or out around the pointer; selected
+points remain visible as you zoom. **Clear selected points** or **Clear
+selected line** resets the selection. The selected dataset color styles
+Scatter points without affecting which points are selected. For Line and Bar
+plots, **Pick data color from chart** selects the series color for extraction
+and display. **Automatic** precision truncates X and Y to three significant
+figures;
 choose **Manual significant figures** to set each axis independently.
 Truncation does not round up, and values with fewer than the selected number of
 significant figures remain unchanged (for example, `0.000000001` has one
-significant figure). Added or edited line points are truncated before display
-and saving. Duplicate coordinate pairs after truncation are removed. An
-interactive graph displays the extracted data points; hover over any point to
-see its X and Y values.
+significant figure). Duplicate coordinate pairs after truncation are removed.
+Hover over a graph point to see its dataset name and X/Y values.
 Review the extracted table and color on the graph-bounds tab before adding it.
-Saved datasets appear in tabs, where you can view or download each one as a
-CSV. Select **Clear saved datasets** to remove the session's results.
+With an image loaded, confirmed datasets appear in the third, **Saved datasets**
+tab. It lists only confirmed datasets; there you can rename a dataset, add or
+delete its points, delete the dataset, or download it as a CSV. The augmented
+graph overlays saved datasets with the current extraction. Datasets are kept in
+ascending X-axis order, including after points are added or edited. When no
+image is loaded, saved datasets remain available on the page. Select
+**Clear saved datasets** to remove all session results.

@@ -1,6 +1,7 @@
 import html
 import os
 import re
+import uuid
 from decimal import Decimal, ROUND_DOWN
 
 import altair as alt
@@ -9,10 +10,83 @@ import numpy as np
 import pandas as pd
 import pytesseract
 import streamlit as st
-from PIL import Image
+from PIL import Image, ImageDraw
 from streamlit_drawable_canvas import st_canvas
 
 AUTO_SIGNIFICANT_FIGURES = 3
+MAX_DESKEW_ANGLE = 10.0
+LINE_GAP_TOLERANCE_PX = 10
+
+POINT_SELECTION_WHEEL_ZOOM_JS = """
+export default function(component) {
+    const { data, setStateValue } = component;
+    const container = document.querySelector(".st-key-point_selection_canvas");
+    if (!container) return;
+
+    let view = { ...data.view };
+    let updateTimer = null;
+    const clamp = (value, minimum, maximum) =>
+        Math.max(minimum, Math.min(maximum, value));
+
+    const handleWheel = (event) => {
+        const path = event.composedPath();
+        if (!path.includes(container)) return;
+
+        const canvas = path.find((item) => item instanceof HTMLCanvasElement);
+        if (!canvas) return;
+
+        const zoom = Number(view.zoom) || 1;
+        const nextZoom = clamp(
+            zoom * Math.exp(-event.deltaY * 0.0015),
+            1,
+            8
+        );
+        if (Math.abs(nextZoom - zoom) < 0.001) return;
+        event.preventDefault();
+
+        const rect = canvas.getBoundingClientRect();
+        if (!rect.width || !rect.height) return;
+
+        const ratioX = clamp((event.clientX - rect.left) / rect.width, 0, 1);
+        const ratioY = clamp((event.clientY - rect.top) / rect.height, 0, 1);
+        const imageX = Number(view.left) + ratioX * Number(view.width);
+        const imageY = Number(view.top) + ratioY * Number(view.height);
+        const width = Number(data.imageWidth) / nextZoom;
+        const height = Number(data.imageHeight) / nextZoom;
+
+        view = {
+            zoom: nextZoom,
+            left: clamp(imageX - ratioX * width, 0, data.imageWidth - width),
+            top: clamp(imageY - ratioY * height, 0, data.imageHeight - height),
+            width,
+            height
+        };
+
+        if (updateTimer) clearTimeout(updateTimer);
+        updateTimer = setTimeout(() => {
+            setStateValue("view", view);
+            updateTimer = null;
+        }, 75);
+    };
+
+    document.addEventListener("wheel", handleWheel, {
+        capture: true,
+        passive: false
+    });
+    return () => {
+        document.removeEventListener("wheel", handleWheel, true);
+        if (updateTimer) clearTimeout(updateTimer);
+    };
+};
+"""
+
+
+@st.cache_resource
+def get_point_selection_wheel_zoom_component():
+    return st.components.v2.component(
+        "my_digitizer_point_selection_wheel_zoom",
+        js=POINT_SELECTION_WHEEL_ZOOM_JS,
+    )
 
 
 def upload_file():
@@ -20,6 +94,95 @@ def upload_file():
         "Upload an image",
         type=["gif", "tif", "tiff", "jpg", "jpeg", "png", "webp"],
     )
+
+
+def deskew_image(image):
+    image_array = np.asarray(image.convert("RGB"))
+    detection_scale = min(1.0, 2000 / max(image.size))
+    detection_image = (
+        image_array
+        if detection_scale == 1
+        else cv2.resize(
+            image_array,
+            None,
+            fx=detection_scale,
+            fy=detection_scale,
+            interpolation=cv2.INTER_AREA,
+        )
+    )
+    grayscale = cv2.cvtColor(detection_image, cv2.COLOR_RGB2GRAY)
+    edges = cv2.Canny(grayscale, 50, 150, apertureSize=3)
+
+    min_dimension = min(detection_image.shape[:2])
+    max_dimension = max(detection_image.shape[:2])
+    lines = cv2.HoughLinesP(
+        edges,
+        rho=1,
+        theta=np.pi / 1800,
+        threshold=max(30, int(min_dimension * 0.08)),
+        minLineLength=max(40, int(min_dimension * 0.25)),
+        maxLineGap=max(8, int(max_dimension * 0.02)),
+    )
+    if lines is None:
+        return image, 0.0
+
+    angles = []
+    lengths = []
+    for x1, y1, x2, y2 in np.asarray(lines).reshape(-1, 4):
+        length = float(np.hypot(x2 - x1, y2 - y1))
+        angle = (
+            np.degrees(np.arctan2(y2 - y1, x2 - x1)) + 90
+        ) % 180 - 90
+        if abs(angle) <= MAX_DESKEW_ANGLE:
+            skew_angle = angle
+        elif abs(abs(angle) - 90) <= MAX_DESKEW_ANGLE:
+            skew_angle = angle - np.copysign(90, angle)
+        else:
+            continue
+        angles.append(skew_angle)
+        lengths.append(length)
+
+    if not angles:
+        return image, 0.0
+
+    angles = np.asarray(angles)
+    lengths = np.asarray(lengths)
+    order = np.argsort(angles)
+    cumulative_lengths = np.cumsum(lengths[order])
+    median_index = np.searchsorted(
+        cumulative_lengths,
+        cumulative_lengths[-1] / 2,
+    )
+    skew_angle = angles[order[median_index]]
+
+    inliers = np.abs(angles - skew_angle) <= 2.0
+    if lengths[inliers].sum() < lengths.sum() * 0.6:
+        return image, 0.0
+    if abs(skew_angle) < 0.25:
+        return image, 0.0
+
+    width, height = image.size
+    rotation = cv2.getRotationMatrix2D(
+        (width / 2, height / 2),
+        float(skew_angle),
+        1.0,
+    )
+    cos_angle = abs(rotation[0, 0])
+    sin_angle = abs(rotation[0, 1])
+    output_width = int(np.ceil(height * sin_angle + width * cos_angle))
+    output_height = int(np.ceil(height * cos_angle + width * sin_angle))
+    rotation[0, 2] += output_width / 2 - width / 2
+    rotation[1, 2] += output_height / 2 - height / 2
+
+    straightened = cv2.warpAffine(
+        image_array,
+        rotation,
+        (output_width, output_height),
+        flags=cv2.INTER_CUBIC,
+        borderMode=cv2.BORDER_CONSTANT,
+        borderValue=(255, 255, 255),
+    )
+    return Image.fromarray(straightened), float(skew_angle)
 
 
 def select_workspace_tab(tab_label):
@@ -166,16 +329,42 @@ def truncate_data_points_to_significant_figures(
 
 
 def display_interactive_data_graph(
-    dataset,
+    datasets,
     plot_type,
     x_scale,
     y_scale,
-    point_color,
+    x_column,
+    y_column,
 ):
-    x_column, y_column = dataset.columns
-    chart = alt.Chart(dataset).encode(
+    graph_rows = []
+    dataset_names = []
+    dataset_colors = []
+    for dataset in datasets:
+        base_name = dataset["name"]
+        graph_name = base_name
+        suffix = 2
+        while graph_name in dataset_names:
+            graph_name = f"{base_name} ({suffix})"
+            suffix += 1
+        dataset_names.append(graph_name)
+        dataset_colors.append(dataset["color"])
+
+        dataset_x_column, dataset_y_column = dataset["data"].columns
+        for x_value, y_value in dataset["data"][
+            [dataset_x_column, dataset_y_column]
+        ].itertuples(index=False, name=None):
+            graph_rows.append(
+                {
+                    "dataset": graph_name,
+                    "x": x_value,
+                    "y": y_value,
+                    "plot_type": dataset.get("plot_type", plot_type),
+                }
+            )
+
+    chart = alt.Chart(pd.DataFrame(graph_rows)).encode(
         x=alt.X(
-            field=x_column,
+            field="x",
             type="quantitative",
             title=x_column,
             scale=alt.Scale(
@@ -183,32 +372,34 @@ def display_interactive_data_graph(
             ),
         ),
         y=alt.Y(
-            field=y_column,
+            field="y",
             type="quantitative",
             title=y_column,
             scale=alt.Scale(
                 type="log" if y_scale == "Logarithmic" else "linear"
             ),
         ),
-    )
-    points = chart.mark_point(
-        filled=True,
-        size=75,
-        color=point_color,
-    ).encode(
+        color=alt.Color(
+            field="dataset",
+            type="nominal",
+            title="Dataset",
+            scale=alt.Scale(domain=dataset_names, range=dataset_colors),
+        ),
         tooltip=[
-            alt.Tooltip(field=x_column, type="quantitative", title=x_column),
-            alt.Tooltip(field=y_column, type="quantitative", title=y_column),
-        ]
+            alt.Tooltip(field="dataset", type="nominal", title="Dataset"),
+            alt.Tooltip(field="x", type="quantitative", title=x_column),
+            alt.Tooltip(field="y", type="quantitative", title=y_column),
+        ],
     )
-    if plot_type == "Line":
-        line = chart.mark_line(color=point_color)
-        chart = line + points
-    else:
-        chart = points
+    points = chart.mark_point(filled=True, size=75)
+    lines = (
+        chart.transform_filter(alt.datum.plot_type == "Line")
+        .mark_line()
+        .encode(order=alt.Order(field="x", type="quantitative"))
+    )
 
     st.altair_chart(
-        chart.properties(height=400),
+        (lines + points).properties(height=400),
         use_container_width=True,
     )
 
@@ -282,82 +473,39 @@ def create_color_mask(image, bounds, selected_color, tolerance):
     return squared_distance <= tolerance * tolerance
 
 
-def find_points_off_detected_line(
-    dataset,
-    color_mask,
+def create_connected_color_mask(
+    image,
     bounds,
-    x_calibration,
-    y_calibration,
-    existing_points=None,
+    selected_color,
+    tolerance,
+    seed_point,
 ):
-    if dataset.empty:
-        return []
+    color_mask = create_color_mask(image, bounds, selected_color, tolerance)
+    x0, y0, x1, y1 = bounds
+    seed_x, seed_y = seed_point
+    if not (x0 <= seed_x <= x1 and y0 <= seed_y <= y1):
+        return np.zeros_like(color_mask)
 
-    existing_points = existing_points or set()
-    x0, _, _, _ = bounds
-    data_columns = np.flatnonzero(np.any(color_mask, axis=0))
-    if data_columns.size == 0:
-        return list(range(1, len(dataset) + 1))
+    local_x = seed_x - x0
+    local_y = seed_y - y0
+    if not color_mask[local_y, local_x]:
+        return np.zeros_like(color_mask)
 
-    center_y_values = np.array(
-        [
-            np.median(np.flatnonzero(color_mask[:, column]))
-            for column in data_columns
-        ],
-        dtype=float,
+    bridge_kernel_size = LINE_GAP_TOLERANCE_PX + 1
+    bridge_kernel = cv2.getStructuringElement(
+        cv2.MORPH_ELLIPSE,
+        (bridge_kernel_size, bridge_kernel_size),
     )
-    tolerance_pixels = color_mask.shape[0] * 0.01
-    invalid_rows = []
-
-    for row_number, (x_value, y_value) in enumerate(
-        dataset.itertuples(index=False, name=None),
-        start=1,
-    ):
-        try:
-            x_value = float(x_value)
-            y_value = float(y_value)
-            if (
-                not np.isfinite(x_value)
-                or not np.isfinite(y_value)
-                or (
-                    x_calibration[2] == "Logarithmic"
-                    and x_value <= 0
-                )
-                or (
-                    y_calibration[2] == "Logarithmic"
-                    and y_value <= 0
-                )
-            ):
-                invalid_rows.append(row_number)
-                continue
-
-            if (x_value, y_value) in existing_points:
-                continue
-
-            local_x = axis_pixel(x_value, x_calibration) - x0
-            local_y = axis_pixel(y_value, y_calibration) - bounds[1]
-        except (OverflowError, TypeError, ValueError):
-            invalid_rows.append(row_number)
-            continue
-
-        if (
-            not np.isfinite(local_x)
-            or not np.isfinite(local_y)
-            or local_x < data_columns[0]
-            or local_x > data_columns[-1]
-        ):
-            invalid_rows.append(row_number)
-            continue
-
-        detected_y = np.interp(
-            local_x,
-            data_columns,
-            center_y_values,
-        )
-        if abs(local_y - detected_y) > tolerance_pixels:
-            invalid_rows.append(row_number)
-
-    return invalid_rows
+    bridged_mask = cv2.dilate(
+        color_mask.astype(np.uint8),
+        bridge_kernel,
+    )
+    _, labels = cv2.connectedComponents(
+        bridged_mask,
+        connectivity=8,
+    )
+    component_label = labels[local_y, local_x]
+    return color_mask & (labels == component_label)
 
 
 def get_plot_bounds(canvas_result, image_width, image_height):
@@ -435,6 +583,80 @@ def display_point_to_image(
         max(0.0, min(image_width - 1.0, image_x)),
         max(0.0, min(image_height - 1.0, image_y)),
     )
+
+
+def selection_canvas_point_to_image(point, canvas_size, view_bounds):
+    canvas_width, canvas_height = canvas_size
+    view_x0, view_y0, view_x1, view_y1 = view_bounds
+    view_x, view_y = display_point_to_image(
+        point,
+        canvas_width,
+        canvas_height,
+        view_x1 - view_x0,
+        view_y1 - view_y0,
+    )
+    return int(round(view_x0 + view_x)), int(round(view_y0 + view_y))
+
+
+def draw_selected_points_on_view(image, selected_points, view_bounds):
+    view_x0, view_y0, view_x1, view_y1 = view_bounds
+    view_width = view_x1 - view_x0
+    view_height = view_y1 - view_y0
+    drawing = ImageDraw.Draw(image)
+
+    for image_x, image_y in selected_points:
+        if not (
+            view_x0 <= image_x < view_x1
+            and view_y0 <= image_y < view_y1
+        ):
+            continue
+        canvas_x = int(
+            round((image_x - view_x0 + 0.5) * image.width / view_width - 0.5)
+        )
+        canvas_y = int(
+            round((image_y - view_y0 + 0.5) * image.height / view_height - 0.5)
+        )
+        drawing.ellipse(
+            (canvas_x - 6, canvas_y - 6, canvas_x + 6, canvas_y + 6),
+            fill="#00c853",
+            outline="#006b2c",
+            width=2,
+        )
+    return image
+
+
+def extract_selected_scatter_points(
+    selected_points,
+    bounds,
+    x_calibration,
+    y_calibration,
+    x_axis_label,
+    y_axis_label,
+):
+    x0, y0, x1, y1 = bounds
+    data_points = []
+    outside_bounds = 0
+
+    for image_x, image_y in selected_points:
+        if not (x0 <= image_x <= x1 and y0 <= image_y <= y1):
+            outside_bounds += 1
+            continue
+        data_points.append(
+            (
+                axis_value(image_x, x_calibration),
+                axis_value(image_y, y_calibration),
+            )
+        )
+
+    x_column = x_axis_label.strip() or "X"
+    y_column = y_axis_label.strip() or "Y"
+    if x_column == y_column:
+        y_column = f"Y: {y_column}"
+
+    dataset = pd.DataFrame(data_points, columns=[x_column, y_column])
+    if not dataset.empty:
+        dataset.sort_values(x_column, inplace=True, ignore_index=True)
+    return dataset, outside_bounds
 
 
 def display_bounds_to_image(
@@ -632,10 +854,76 @@ def display_point_canvas(image, key):
 
 
 def display_datasets(datasets):
+    for item in datasets:
+        name_key = f"saved_dataset_name_{item['id']}"
+        item.setdefault("edit_revision", 0)
+        if name_key not in st.session_state:
+            st.session_state[name_key] = item["name"]
+
+    rename_error = st.session_state.get("saved_dataset_name_error")
+    if rename_error:
+        st.error(rename_error)
+
     tabs = st.tabs([item["name"] for item in datasets])
-    for index, (tab, item) in enumerate(zip(tabs, datasets)):
+    for tab, item in zip(tabs, datasets):
+        dataset_id = item["id"]
         with tab:
-            st.dataframe(item["data"], use_container_width=True)
+            st.text_input(
+                "Dataset name",
+                key=f"saved_dataset_name_{dataset_id}",
+                on_change=rename_saved_dataset,
+                args=(dataset_id,),
+            )
+            st.caption("Add rows with + or delete points from a row menu.")
+            edited_data = st.data_editor(
+                item["data"],
+                num_rows="dynamic",
+                use_container_width=True,
+                hide_index=True,
+                key=(
+                    f"saved_dataset_points_{dataset_id}_"
+                    f"{item['edit_revision']}"
+                ),
+            )
+            edited_data = edited_data.apply(pd.to_numeric, errors="coerce")
+            missing_values = edited_data.isna()
+            incomplete_rows = (
+                missing_values.any(axis=1)
+                & ~missing_values.all(axis=1)
+            )
+            if incomplete_rows.any():
+                row_numbers = (
+                    np.flatnonzero(incomplete_rows.to_numpy()) + 1
+                ).tolist()
+                st.error(
+                    "Complete or delete partially filled row(s): "
+                    f"{row_numbers}."
+                )
+            else:
+                edited_data = edited_data.loc[
+                    ~missing_values.all(axis=1)
+                ].reset_index(drop=True)
+                editor_changed = not edited_data.equals(item["data"])
+                edited_data = truncate_data_points_to_significant_figures(
+                    edited_data,
+                    item["x_significant_figures"],
+                    item["y_significant_figures"],
+                )
+                edited_data = edited_data.sort_values(
+                    edited_data.columns[0],
+                    ignore_index=True,
+                )
+                item["data"] = edited_data
+                if editor_changed:
+                    item["edit_revision"] += 1
+                    st.rerun()
+
+            st.button(
+                "Delete dataset",
+                key=f"delete_saved_dataset_{dataset_id}",
+                on_click=delete_saved_dataset,
+                args=(dataset_id,),
+            )
 
             safe_name = re.sub(r"[^A-Za-z0-9_-]+", "_", item["name"]).strip("_")
             safe_name = safe_name or "dataset"
@@ -644,11 +932,61 @@ def display_datasets(datasets):
                 data=item["data"].to_csv(index=False).encode("utf-8"),
                 file_name=f"{safe_name}.csv",
                 mime="text/csv",
-                key=f"download_dataset_{index}",
+                key=f"download_dataset_{dataset_id}",
             )
 
 
-def add_saved_dataset(name, dataset):
+def rename_saved_dataset(dataset_id):
+    datasets = st.session_state.saved_datasets
+    dataset = next(
+        item for item in datasets if item["id"] == dataset_id
+    )
+    name_key = f"saved_dataset_name_{dataset_id}"
+    requested_name = st.session_state[name_key].strip()
+    if not requested_name:
+        st.session_state[name_key] = dataset["name"]
+        st.session_state.saved_dataset_name_error = (
+            "Dataset names cannot be empty."
+        )
+        return
+
+    existing_names = {
+        item["name"]
+        for item in datasets
+        if item["id"] != dataset_id
+    }
+    new_name = requested_name
+    suffix = 2
+    while new_name in existing_names:
+        new_name = f"{requested_name} ({suffix})"
+        suffix += 1
+
+    dataset["name"] = new_name
+    st.session_state[name_key] = new_name
+    st.session_state.saved_dataset_name_error = None
+
+
+def delete_saved_dataset(dataset_id):
+    st.session_state.saved_datasets = [
+        item
+        for item in st.session_state.saved_datasets
+        if item["id"] != dataset_id
+    ]
+    for key in list(st.session_state.keys()):
+        if key == f"saved_dataset_name_{dataset_id}" or key.startswith(
+            f"saved_dataset_points_{dataset_id}_"
+        ):
+            del st.session_state[key]
+
+
+def add_saved_dataset(
+    name,
+    dataset,
+    color,
+    plot_type,
+    x_significant_figures,
+    y_significant_figures,
+):
     saved_names = {item["name"] for item in st.session_state.saved_datasets}
     saved_name = name
     suffix = 2
@@ -656,22 +994,72 @@ def add_saved_dataset(name, dataset):
         saved_name = f"{name} ({suffix})"
         suffix += 1
 
-    st.session_state.saved_datasets.append(
-        {"name": saved_name, "data": dataset.copy()}
+    dataset_id = uuid.uuid4().hex
+    dataset = dataset.sort_values(
+        dataset.columns[0],
+        ascending=True,
+        kind="stable",
+        ignore_index=True,
     )
+    st.session_state.saved_datasets.append(
+        {
+            "id": dataset_id,
+            "name": saved_name,
+            "data": dataset,
+            "color": color,
+            "plot_type": plot_type,
+            "x_significant_figures": x_significant_figures,
+            "y_significant_figures": y_significant_figures,
+            "edit_revision": 0,
+        }
+    )
+    st.session_state[f"saved_dataset_name_{dataset_id}"] = saved_name
+
+
+def clear_saved_datasets():
+    st.session_state.saved_datasets.clear()
+    st.session_state.saved_dataset_name_error = None
+    for key in list(st.session_state.keys()):
+        if key.startswith(
+            ("saved_dataset_name_", "saved_dataset_points_")
+        ):
+            del st.session_state[key]
 
 
 st.session_state.setdefault("saved_datasets", [])
 st.session_state.setdefault("selected_data_color", "#ff0000")
 st.session_state.setdefault("pending_dataset", None)
+st.session_state.setdefault("pending_dataset_name", "")
 st.session_state.setdefault("current_dataset", None)
 st.session_state.setdefault("axis_ocr_result", None)
 st.session_state.setdefault("axis_ocr_signature", None)
+for saved_dataset in st.session_state.saved_datasets:
+    if "id" not in saved_dataset:
+        saved_dataset["id"] = uuid.uuid4().hex
+    if "color" not in saved_dataset:
+        saved_dataset["color"] = st.session_state.selected_data_color
+    saved_dataset.setdefault(
+        "x_significant_figures",
+        AUTO_SIGNIFICANT_FIGURES,
+    )
+    saved_dataset.setdefault(
+        "y_significant_figures",
+        AUTO_SIGNIFICANT_FIGURES,
+    )
+    saved_dataset.setdefault("edit_revision", 0)
+    saved_data = saved_dataset["data"]
+    saved_dataset["data"] = saved_data.sort_values(
+        saved_data.columns[0],
+        ascending=True,
+        kind="stable",
+        ignore_index=True,
+    )
 
 uploaded_file = upload_file()
 
 if uploaded_file is not None:
     source_image = Image.open(uploaded_file).convert("RGB")
+    source_image, deskew_angle = deskew_image(source_image)
     image = source_image.copy()
     image.thumbnail((800, 600))
     pixel_scale_x = source_image.width / image.width
@@ -679,8 +1067,20 @@ if uploaded_file is not None:
     pixel_area_scale = pixel_scale_x * pixel_scale_y
 
     st.success(f"Uploaded: {uploaded_file.name}")
+    if deskew_angle:
+        st.info(
+            "Automatically straightened the image by "
+            f"{abs(deskew_angle):.1f}°."
+        )
     settings = st.sidebar
     settings.header("Graph settings")
+    plot_type = settings.selectbox(
+        "Plot type",
+        ["Line", "Scatter", "Bar"],
+        index=None,
+        placeholder="Select plot type",
+        key="plot_type",
+    )
     settings.subheader("Axis labels")
 
     x_axis_label = settings.text_input("X-axis label", value="X-axis")
@@ -692,25 +1092,31 @@ if uploaded_file is not None:
         f"Y: {y_unit or 'not specified'}"
     )
 
-    dataset_name = settings.text_input(
-        "Dataset name",
-        value=uploaded_file.name.rsplit(".", 1)[0],
-    )
     image_id = (uploaded_file.name, uploaded_file.size)
+    if st.session_state.get("point_selection_image_id") != image_id:
+        st.session_state.point_selection_image_id = image_id
+        st.session_state.selected_scatter_points = []
+        st.session_state.selected_line_seed_point = None
+        st.session_state.point_selection_canvas_revision = 0
+    if "dataset_name" not in st.session_state:
+        st.session_state.dataset_name = uploaded_file.name.rsplit(".", 1)[0]
     if st.session_state.get("plot_bounds_image_id") != image_id:
         st.session_state.plot_bounds_image_id = image_id
         st.session_state.selected_plot_bounds = None
         st.session_state.axis_ocr_result = None
         st.session_state.axis_ocr_signature = None
         st.session_state.current_dataset = None
+        st.session_state.dataset_name = uploaded_file.name.rsplit(".", 1)[0]
+    if not st.session_state.dataset_name.strip():
+        st.session_state.dataset_name = uploaded_file.name.rsplit(".", 1)[0]
+    dataset_name = st.session_state.dataset_name
 
-    plot_type = settings.selectbox("Plot type", ["Line", "Scatter", "Bar"])
     line_point_count = None
     if plot_type == "Line":
         line_point_count = settings.number_input(
             "Number of line data points",
             min_value=2,
-            max_value=1000,
+            max_value=100,
             value=100,
             step=1,
             key="line_data_point_count",
@@ -719,13 +1125,16 @@ if uploaded_file is not None:
             "Samples are evenly spaced across the calibrated X range; "
             "Y values are interpolated along the detected line."
         )
-    tolerance = settings.slider("Color matching tolerance", 0, 100, 20)
-    min_component_area = settings.slider(
-        "Minimum point/bar area (display pixels)",
-        min_value=1,
-        max_value=100,
-        value=3,
-    )
+    tolerance = 20
+    min_component_area = 3
+    if plot_type != "Scatter":
+        tolerance = settings.slider("Color matching tolerance", 0, 100, 20)
+        min_component_area = settings.slider(
+            "Minimum point/bar area (display pixels)",
+            min_value=1,
+            max_value=100,
+            value=3,
+        )
 
     settings.subheader("Data point precision")
     rounding_mode = settings.selectbox(
@@ -780,21 +1189,27 @@ if uploaded_file is not None:
         """
         <style>
         .st-key-open_dataset_tab,
-        .st-key-open_setup_tab {
+        .st-key-open_saved_datasets_tab,
+        .st-key-open_setup_tab,
+        .st-key-open_augmented_tab {
             position: fixed;
             top: 50%;
             bottom: auto;
             transform: translateY(-50%);
             z-index: 1000;
         }
-        .st-key-open_dataset_tab {
+        .st-key-open_dataset_tab,
+        .st-key-open_saved_datasets_tab {
             right: 1.25rem;
         }
-        .st-key-open_setup_tab {
+        .st-key-open_setup_tab,
+        .st-key-open_augmented_tab {
             left: 22rem;
         }
         .st-key-open_dataset_tab button,
-        .st-key-open_setup_tab button {
+        .st-key-open_saved_datasets_tab button,
+        .st-key-open_setup_tab button,
+        .st-key-open_augmented_tab button {
             min-width: 5rem;
             min-height: 6rem;
             border-radius: 0.5rem;
@@ -802,7 +1217,8 @@ if uploaded_file is not None:
             box-shadow: 0 2px 8px rgba(0, 0, 0, 0.25);
         }
         @media (max-width: 768px) {
-            .st-key-open_setup_tab {
+            .st-key-open_setup_tab,
+            .st-key-open_augmented_tab {
                 left: 1.25rem;
             }
         }
@@ -812,10 +1228,17 @@ if uploaded_file is not None:
     )
     setup_tab_label = "Axis calibration + graph bounds + color picker"
     dataset_tab_label = "Dataset + augmented graph"
-    setup_tab, dataset_tab = st.tabs(
-        [setup_tab_label, dataset_tab_label],
+    saved_datasets_tab_label = "Saved datasets"
+    setup_tab, dataset_tab, saved_datasets_tab = st.tabs(
+        [setup_tab_label, dataset_tab_label, saved_datasets_tab_label],
         key="workspace_tabs",
         on_change="rerun",
+    )
+    point_selection_view_bounds = (
+        0,
+        0,
+        source_image.width,
+        source_image.height,
     )
     with setup_tab:
         if setup_tab.open:
@@ -850,8 +1273,21 @@ if uploaded_file is not None:
             st.session_state.selected_plot_bounds = None
         bounds = st.session_state.get("selected_plot_bounds")
 
-        st.subheader("Pick data color from chart")
-        st.caption("Click the chart's data color, then choose Use sampled color.")
+        st.subheader("Choose dataset color")
+        if plot_type == "Scatter":
+            st.caption(
+                "For Scatter plots, this color styles the dataset; select "
+                "points individually in this tab."
+            )
+        elif plot_type == "Line":
+            st.caption(
+                "Sample or choose the line color to trace, then click the "
+                "line itself in the selection canvas below."
+            )
+        else:
+            st.caption(
+                "Click the chart's data color, then choose Use sampled color."
+            )
         color_canvas = display_point_canvas(image, "chart_color_picker")
         color_point = get_color_pick_point(
             color_canvas,
@@ -876,7 +1312,11 @@ if uploaded_file is not None:
             if st.button("Use sampled color"):
                 st.session_state.selected_data_color = sampled_color
         selected_color = st.color_picker(
-            "Data color used for extraction",
+            (
+                "Dataset display color"
+                if plot_type == "Scatter"
+                else "Data color used for extraction"
+            ),
             key="selected_data_color",
         )
 
@@ -1073,10 +1513,182 @@ if uploaded_file is not None:
         if calibration_error:
             st.error(calibration_error)
 
+        if plot_type in (None, "Scatter", "Line"):
+            if plot_type == "Line":
+                st.subheader("Select a line to trace")
+                st.caption(
+                    "Choose the line color with the picker above, then click "
+                    "the line itself. Gaps up to 10 pixels are bridged."
+                )
+            elif plot_type == "Scatter":
+                st.subheader("Scatter point selection")
+                st.caption(
+                    "Click the center of each point to include it. Clicks "
+                    "outside the graph bounds are ignored."
+                )
+            else:
+                st.subheader("Scatter point selection")
+                st.caption(
+                    "Click the center of each point. Choose Scatter in Graph "
+                    "settings to use these selections."
+                )
+            if bounds is None:
+                st.info(
+                    "Draw the graph bounds above; selections outside those "
+                    "bounds will be ignored."
+                )
+
+            wheel_key = "point_selection_wheel_zoom_" + str(
+                abs(hash((image_id, source_image.size)))
+            )
+            default_view = {
+                "zoom": 1.0,
+                "left": 0.0,
+                "top": 0.0,
+                "width": float(source_image.width),
+                "height": float(source_image.height),
+            }
+            wheel_widget_state = st.session_state.get(wheel_key, {})
+            view_state = wheel_widget_state.get("view", default_view)
+            scatter_zoom = max(
+                1.0,
+                min(8.0, float(view_state.get("zoom", 1.0))),
+            )
+            crop_width = max(
+                1,
+                int(round(source_image.width / scatter_zoom)),
+            )
+            crop_height = max(
+                1,
+                int(round(source_image.height / scatter_zoom)),
+            )
+            crop_left = max(
+                0,
+                min(
+                    source_image.width - crop_width,
+                    int(round(float(view_state.get("left", 0.0)))),
+                ),
+            )
+            crop_top = max(
+                0,
+                min(
+                    source_image.height - crop_height,
+                    int(round(float(view_state.get("top", 0.0)))),
+                ),
+            )
+            point_selection_view_bounds = (
+                crop_left,
+                crop_top,
+                crop_left + crop_width,
+                crop_top + crop_height,
+            )
+            current_view = {
+                "zoom": scatter_zoom,
+                "left": float(crop_left),
+                "top": float(crop_top),
+                "width": float(crop_width),
+                "height": float(crop_height),
+            }
+            selection_image = source_image.crop(
+                point_selection_view_bounds
+            ).resize(image.size, Image.Resampling.LANCZOS)
+
+            if plot_type == "Line":
+                line_seed_point = st.session_state.selected_line_seed_point
+                selected_markers = (
+                    [line_seed_point] if line_seed_point is not None else []
+                )
+            else:
+                selected_markers = st.session_state.selected_scatter_points
+            draw_selected_points_on_view(
+                selection_image,
+                selected_markers,
+                point_selection_view_bounds,
+            )
+            selection_canvas_mode = (
+                "line" if plot_type == "Line" else "scatter"
+            )
+            selection_canvas_key = "data_points_" + str(
+                abs(
+                    hash(
+                        (
+                            image_id,
+                            point_selection_view_bounds,
+                            st.session_state.point_selection_canvas_revision,
+                            selection_canvas_mode,
+                        )
+                    )
+                )
+            )
+            with st.container(key="point_selection_canvas"):
+                get_point_selection_wheel_zoom_component()(
+                    key=wheel_key,
+                    data={
+                        "imageWidth": source_image.width,
+                        "imageHeight": source_image.height,
+                        "view": current_view,
+                    },
+                    default={"view": default_view},
+                    on_view_change=lambda: None,
+                    height=1,
+                )
+                st.caption(
+                    f"Zoom: {scatter_zoom:.1f}x. Scroll over the chart to "
+                    "zoom around the pointer. Zooming large images may take "
+                    "a moment."
+                )
+                scatter_canvas = display_point_canvas(
+                    selection_image,
+                    selection_canvas_key,
+                )
+            visible_points = get_canvas_points(
+                scatter_canvas,
+                image.width,
+                image.height,
+            )
+            for point in visible_points:
+                image_point = selection_canvas_point_to_image(
+                    point,
+                    image.size,
+                    point_selection_view_bounds,
+                )
+                if plot_type == "Line":
+                    st.session_state.selected_line_seed_point = image_point
+                elif image_point not in st.session_state.selected_scatter_points:
+                    st.session_state.selected_scatter_points.append(image_point)
+
+            if plot_type == "Line":
+                line_seed_point = st.session_state.selected_line_seed_point
+                if line_seed_point is None:
+                    st.caption("No line selected yet.")
+                else:
+                    st.caption(
+                        "Line seed selected at pixel "
+                        f"({line_seed_point[0]}, {line_seed_point[1]})."
+                    )
+                clear_label = "Clear selected line"
+                clear_key = "clear_selected_line"
+            else:
+                st.caption(
+                    "Selected points across zoom views: "
+                    f"{len(st.session_state.selected_scatter_points)}"
+                )
+                clear_label = "Clear selected points"
+                clear_key = "clear_scatter_points"
+
+            if st.button(clear_label, key=clear_key):
+                if plot_type == "Line":
+                    st.session_state.selected_line_seed_point = None
+                else:
+                    st.session_state.selected_scatter_points = []
+                st.session_state.point_selection_canvas_revision += 1
+                st.rerun()
+
         st.subheader("Review dataset")
         if st.button(
             "Review dataset before adding",
             key="review_dataset",
+            disabled=plot_type is None,
         ):
             current_dataset = st.session_state.current_dataset
             if current_dataset is None:
@@ -1086,23 +1698,50 @@ if uploaded_file is not None:
                     "name": current_dataset["name"],
                     "data": current_dataset["data"].copy(),
                     "color": current_dataset["color"],
+                    "plot_type": current_dataset["plot_type"],
+                    "x_significant_figures": current_dataset[
+                        "x_significant_figures"
+                    ],
+                    "y_significant_figures": current_dataset[
+                        "y_significant_figures"
+                    ],
                 }
+                st.session_state.pending_dataset_name = current_dataset["name"]
+
+        if plot_type is None:
+            st.info(
+                "Choose a plot type in Graph settings before reviewing "
+                "the dataset."
+            )
 
         pending_dataset = st.session_state.pending_dataset
         if pending_dataset is not None:
-            st.write(f"**Dataset:** {pending_dataset['name']}")
-            st.write(f"**Color used:** {pending_dataset['color']}")
-            st.dataframe(
-                pending_dataset["data"],
-                use_container_width=True,
+            pending_name = st.text_input(
+                "Dataset name",
+                key="pending_dataset_name",
             )
+            pending_dataset["name"] = pending_name.strip()
+            st.write(f"**Color used:** {pending_dataset['color']}")
+            with st.expander("Dataset"):
+                st.dataframe(
+                    pending_dataset["data"],
+                    use_container_width=True,
+                )
 
             confirm_column, cancel_column = st.columns(2)
             with confirm_column:
-                if st.button("Confirm and add", key="confirm_dataset"):
+                if st.button(
+                    "Confirm and add",
+                    key="confirm_dataset",
+                    disabled=not pending_name.strip(),
+                ):
                     add_saved_dataset(
-                        pending_dataset["name"],
+                        pending_name.strip(),
                         pending_dataset["data"],
+                        pending_dataset["color"],
+                        pending_dataset["plot_type"],
+                        pending_dataset["x_significant_figures"],
+                        pending_dataset["y_significant_figures"],
                     )
                     st.session_state.pending_dataset = None
                     st.rerun()
@@ -1113,7 +1752,7 @@ if uploaded_file is not None:
 
     with dataset_tab:
         if dataset_tab.open:
-            previous_tab_column, _ = st.columns([1, 12])
+            previous_tab_column, _, next_tab_column = st.columns([1, 12, 1])
             with previous_tab_column:
                 st.button(
                     "←",
@@ -1122,8 +1761,18 @@ if uploaded_file is not None:
                     on_click=select_workspace_tab,
                     args=(setup_tab_label,),
                 )
+            with next_tab_column:
+                st.button(
+                    "→",
+                    key="open_saved_datasets_tab",
+                    help="Go to Saved datasets",
+                    on_click=select_workspace_tab,
+                    args=(saved_datasets_tab_label,),
+                )
         current_dataset_ready = False
-        if bounds is None:
+        if plot_type is None:
+            st.info("Select a plot type in Graph settings to extract data.")
+        elif bounds is None:
             st.info(
                 "Use the Axis calibration + graph bounds + color picker tab "
                 "to select the plot area."
@@ -1152,163 +1801,162 @@ if uploaded_file is not None:
             st.error(
                 "The bar baseline must be positive for a logarithmic Y axis."
             )
+        elif (
+            plot_type == "Line"
+            and st.session_state.selected_line_seed_point is None
+        ):
+            st.info(
+                "Choose the line color with the picker, then click the line "
+                "in the Axis calibration tab."
+            )
+        elif (
+            plot_type == "Line"
+            and not (
+                bounds[0]
+                <= st.session_state.selected_line_seed_point[0]
+                <= bounds[2]
+                and bounds[1]
+                <= st.session_state.selected_line_seed_point[1]
+                <= bounds[3]
+            )
+        ):
+            st.warning(
+                "Select a point on the line inside the graph bounds."
+            )
         elif not dataset_name.strip():
             st.error("Enter a name for the dataset.")
         else:
-            color_mask = create_color_mask(
-                source_image,
-                bounds,
-                selected_color,
-                tolerance,
-            )
-            dataset = extract_dataset(
-                image=source_image,
-                bounds=bounds,
-                plot_type=plot_type,
-                selected_color=selected_color,
-                tolerance=tolerance,
-                x_axis_label=x_axis_label,
-                y_axis_label=y_axis_label,
-                min_component_area=min_component_area,
-                x_calibration=x_calibration,
-                y_calibration=y_calibration,
-                pixel_area_scale=pixel_area_scale,
-                bar_baseline=bar_baseline,
-                line_point_count=line_point_count,
-                color_mask=color_mask,
-            )
+            if plot_type == "Scatter":
+                dataset, outside_bounds = extract_selected_scatter_points(
+                    st.session_state.selected_scatter_points,
+                    bounds,
+                    x_calibration,
+                    y_calibration,
+                    x_axis_label,
+                    y_axis_label,
+                )
+                if outside_bounds:
+                    st.warning(
+                        f"Ignored {outside_bounds} selected point(s) outside "
+                        "the graph bounds."
+                    )
+            else:
+                if plot_type == "Line":
+                    color_mask = create_connected_color_mask(
+                        source_image,
+                        bounds,
+                        selected_color,
+                        tolerance,
+                        st.session_state.selected_line_seed_point,
+                    )
+                else:
+                    color_mask = create_color_mask(
+                        source_image,
+                        bounds,
+                        selected_color,
+                        tolerance,
+                    )
+                dataset = extract_dataset(
+                    image=source_image,
+                    bounds=bounds,
+                    plot_type=plot_type,
+                    selected_color=selected_color,
+                    tolerance=tolerance,
+                    x_axis_label=x_axis_label,
+                    y_axis_label=y_axis_label,
+                    min_component_area=min_component_area,
+                    x_calibration=x_calibration,
+                    y_calibration=y_calibration,
+                    pixel_area_scale=pixel_area_scale,
+                    bar_baseline=bar_baseline,
+                    line_point_count=line_point_count,
+                    color_mask=color_mask,
+                )
             dataset = truncate_data_points_to_significant_figures(
                 dataset,
                 int(x_significant_figures),
                 int(y_significant_figures),
             )
 
-            point_edit_error = None
             if dataset.empty:
-                st.warning("No matching data pixels found inside the selected bounds.")
-            else:
-                if plot_type == "Line":
-                    st.subheader("Adjust line data points")
-                    st.caption(
-                        "Add a row with + or delete a row from its row menu. "
-                        "New or edited points must be within 1% of the plot "
-                        "height from the detected line."
+                if plot_type == "Scatter":
+                    st.info(
+                        "Select one or more points inside the graph bounds "
+                        "to create the Scatter dataset."
                     )
-                    point_editor_signature = (
-                        image_id,
-                        bounds,
-                        selected_color,
-                        tolerance,
-                        line_point_count,
-                        x_calibration,
-                        y_calibration,
-                        dataset.to_csv(index=False),
+                elif plot_type == "Line":
+                    st.warning(
+                        "No connected pixels matched the selected line and "
+                        "data color. Check the color picker and tolerance, "
+                        "then click the line again."
                     )
-                    existing_points = {
-                        (float(x_value), float(y_value))
-                        for x_value, y_value in dataset.itertuples(
-                            index=False,
-                            name=None,
-                        )
-                    }
-                    edited_dataset = st.data_editor(
-                        dataset,
-                        num_rows="dynamic",
-                        use_container_width=True,
-                        hide_index=True,
-                        key=(
-                            "line_data_points_"
-                            f"{abs(hash(point_editor_signature))}"
-                        ),
-                    )
-                    edited_dataset = edited_dataset.apply(
-                        pd.to_numeric,
-                        errors="coerce",
-                    )
-                    missing_values = edited_dataset.isna()
-                    incomplete_rows = (
-                        missing_values.any(axis=1)
-                        & ~missing_values.all(axis=1)
-                    )
-                    if incomplete_rows.any():
-                        row_numbers = (
-                            np.flatnonzero(incomplete_rows.to_numpy()) + 1
-                        ).tolist()
-                        point_edit_error = (
-                            "Complete or delete partially filled row(s): "
-                            f"{row_numbers}."
-                        )
-                    else:
-                        edited_points = edited_dataset.loc[
-                            ~missing_values.all(axis=1)
-                        ].reset_index(drop=True)
-                        edited_points = truncate_data_points_to_significant_figures(
-                            edited_points,
-                            int(x_significant_figures),
-                            int(y_significant_figures),
-                        )
-                        invalid_rows = find_points_off_detected_line(
-                            edited_points,
-                            color_mask,
-                            bounds,
-                            x_calibration,
-                            y_calibration,
-                            existing_points,
-                        )
-                        if invalid_rows:
-                            point_edit_error = (
-                                "Point row(s) "
-                                f"{invalid_rows} must be within 1% of the plot "
-                                "height from the detected line and within its "
-                                "X range."
-                            )
-                        else:
-                            dataset = edited_points.drop_duplicates(
-                                ignore_index=True
-                            )
-                            dataset.sort_values(
-                                dataset.columns[0],
-                                inplace=True,
-                                ignore_index=True,
-                            )
-
-                if point_edit_error:
-                    st.error(point_edit_error)
-                elif dataset.empty:
-                    st.warning("No data points remain in the dataset.")
                 else:
-                    st.session_state.current_dataset = {
-                        "name": dataset_name.strip(),
-                        "data": dataset.copy(),
-                        "color": selected_color,
-                    }
-                    current_dataset_ready = True
-                    st.caption(f"Data points: {len(dataset)}")
-                    st.subheader("Interactive graph of extracted data")
-                    st.caption("Hover over a point to see its X and Y values.")
-                    display_interactive_data_graph(
-                        dataset,
-                        plot_type,
-                        x_scale,
-                        y_scale,
-                        selected_color,
+                    st.warning(
+                        "No matching data pixels found inside the selected bounds."
                     )
-                    st.dataframe(dataset, use_container_width=True)
+            else:
+                st.session_state.current_dataset = {
+                    "name": dataset_name.strip(),
+                    "data": dataset.copy(),
+                    "color": selected_color,
+                    "plot_type": plot_type,
+                    "x_significant_figures": int(x_significant_figures),
+                    "y_significant_figures": int(y_significant_figures),
+                }
+                current_dataset_ready = True
+                st.caption(f"Data points: {len(dataset)}")
+                st.subheader("Interactive graph of extracted data")
+                st.caption("Hover over a point to see its X and Y values.")
+                graph_datasets = list(st.session_state.saved_datasets)
+                if not any(
+                    saved_dataset["data"].equals(dataset)
+                    and saved_dataset["color"] == selected_color
+                    and saved_dataset.get("plot_type", plot_type) == plot_type
+                    for saved_dataset in graph_datasets
+                ):
+                    graph_datasets.append(st.session_state.current_dataset)
+                display_interactive_data_graph(
+                    graph_datasets,
+                    plot_type,
+                    x_scale,
+                    y_scale,
+                    dataset.columns[0],
+                    dataset.columns[1],
+                )
 
         if not current_dataset_ready:
             st.session_state.current_dataset = None
+
+    with saved_datasets_tab:
+        if saved_datasets_tab.open:
+            previous_tab_column, _ = st.columns([1, 12])
+            with previous_tab_column:
+                st.button(
+                    "←",
+                    key="open_augmented_tab",
+                    help="Go to Dataset + augmented graph",
+                    on_click=select_workspace_tab,
+                    args=(dataset_tab_label,),
+                )
         if st.session_state.saved_datasets:
             st.subheader("Saved datasets")
-            if st.button("Clear saved datasets"):
-                st.session_state.saved_datasets.clear()
-            else:
-                display_datasets(st.session_state.saved_datasets)
+            st.button(
+                "Clear saved datasets",
+                key="clear_saved_datasets_tab",
+                on_click=clear_saved_datasets,
+            )
+            display_datasets(st.session_state.saved_datasets)
+        else:
+            st.info(
+                "No datasets have been added yet. Review and confirm a "
+                "dataset to add it here."
+            )
 else:
     st.session_state.current_dataset = None
 
 if uploaded_file is None and st.session_state.saved_datasets:
     st.subheader("Saved datasets")
     if st.button("Clear saved datasets"):
-        st.session_state.saved_datasets.clear()
+        clear_saved_datasets()
     else:
         display_datasets(st.session_state.saved_datasets)
