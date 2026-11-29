@@ -238,6 +238,8 @@ def display_interactive_data_graph(
     y_scale,
     x_column,
     y_column,
+    x_domain,
+    y_domain,
 ):
     graph_rows = []
     dataset_names = []
@@ -271,7 +273,10 @@ def display_interactive_data_graph(
             type="quantitative",
             title=x_column,
             scale=alt.Scale(
-                type="log" if x_scale == "Logarithmic" else "linear"
+                type="log" if x_scale == "Logarithmic" else "linear",
+                domain=list(x_domain),
+                nice=False,
+                zero=False,
             ),
         ),
         y=alt.Y(
@@ -279,7 +284,10 @@ def display_interactive_data_graph(
             type="quantitative",
             title=y_column,
             scale=alt.Scale(
-                type="log" if y_scale == "Logarithmic" else "linear"
+                type="log" if y_scale == "Logarithmic" else "linear",
+                domain=list(y_domain),
+                nice=False,
+                zero=False,
             ),
         ),
         color=alt.Color(
@@ -580,7 +588,10 @@ def create_combined_datasets_csv(datasets):
 
     dataset_headers = []
     column_headers = []
-    for item in datasets:
+    for dataset_index, item in enumerate(datasets):
+        if dataset_index:
+            dataset_headers.append("")
+            column_headers.append("")
         dataset_headers.extend([item["name"], ""])
         column_headers.extend(
             [str(column) for column in item["data"].columns]
@@ -592,7 +603,9 @@ def create_combined_datasets_csv(datasets):
     row_count = max(len(item["data"]) for item in datasets)
     for row_index in range(row_count):
         combined_row = []
-        for item in datasets:
+        for dataset_index, item in enumerate(datasets):
+            if dataset_index:
+                combined_row.append("")
             data = item["data"]
             if row_index < len(data):
                 combined_row.extend(data.iloc[row_index].tolist())
@@ -957,7 +970,7 @@ if uploaded_file is not None:
         unsafe_allow_html=True,
     )
     setup_tab_label = "Axis points + graph bounds + selection"
-    dataset_tab_label = "Dataset + augmented graph"
+    dataset_tab_label = "Augmented graph"
     saved_datasets_tab_label = "Saved datasets"
     setup_tab, dataset_tab, saved_datasets_tab = st.tabs(
         [setup_tab_label, dataset_tab_label, saved_datasets_tab_label],
@@ -977,7 +990,7 @@ if uploaded_file is not None:
                 st.button(
                     "→",
                     key="open_dataset_tab",
-                    help="Go to Dataset + augmented graph",
+                    help="Go to Augmented graph",
                     on_click=select_workspace_tab,
                     args=(dataset_tab_label,),
                 )
@@ -1384,6 +1397,23 @@ if uploaded_file is not None:
                         f"Selected line nodes: {len(line_points)}. "
                         "Each node becomes one data row."
                     )
+                    node_to_delete = st.selectbox(
+                        "Line node to delete",
+                        options=range(len(line_points)),
+                        format_func=lambda index: (
+                            f"Node {index + 1} at pixel "
+                            f"({line_points[index][0]}, "
+                            f"{line_points[index][1]})"
+                        ),
+                        key="line_node_to_delete",
+                    )
+                    if st.button(
+                        "Delete selected line node",
+                        key="delete_selected_line_node",
+                    ):
+                        del line_points[node_to_delete]
+                        st.session_state.point_selection_canvas_revision += 1
+                        st.rerun()
                 clear_label = "Clear selected line nodes"
                 clear_key = "clear_selected_line"
             else:
@@ -1453,7 +1483,55 @@ if uploaded_file is not None:
                     y_scale,
                     preview_data.columns[0],
                     preview_data.columns[1],
+                    (origin_x_value, x_end_value),
+                    (origin_y_value, y_end_value),
                 )
+            elif (
+                plot_type == "Scatter"
+                and st.session_state.selected_scatter_points
+                and x_calibration is not None
+                and y_calibration is not None
+                and not calibration_error
+            ):
+                preview_data, _ = extract_selected_points(
+                    st.session_state.selected_scatter_points,
+                    bounds,
+                    x_calibration,
+                    y_calibration,
+                    x_axis_label,
+                    y_axis_label,
+                )
+                preview_data = truncate_data_points_to_significant_figures(
+                    preview_data,
+                    int(x_significant_figures),
+                    int(y_significant_figures),
+                )
+                if preview_data.empty:
+                    st.info("No selected Scatter points are inside graph bounds.")
+                else:
+                    st.subheader("Scatter data preview")
+                    st.caption(
+                        "Hover over each point to inspect its calibrated X and "
+                        "Y values."
+                    )
+                    display_interactive_data_graph(
+                        [
+                            {
+                                "name": dataset_name.strip()
+                                or "Scatter preview",
+                                "data": preview_data,
+                                "color": selected_color,
+                                "plot_type": "Scatter",
+                            }
+                        ],
+                        "Scatter",
+                        x_scale,
+                        y_scale,
+                        preview_data.columns[0],
+                        preview_data.columns[1],
+                        (origin_x_value, x_end_value),
+                        (origin_y_value, y_end_value),
+                    )
 
         st.subheader("Review dataset")
         if st.button(
@@ -1541,8 +1619,7 @@ if uploaded_file is not None:
                 else:
                     st.error(
                         "No extracted dataset is available. Check the "
-                        "extraction status in the Dataset + augmented graph "
-                        "tab."
+                        "extraction status in the Augmented graph tab."
                     )
             else:
                 st.session_state.pending_dataset = {
@@ -1710,7 +1787,7 @@ if uploaded_file is not None:
                 }
                 current_dataset_ready = True
                 st.caption(f"Data points: {len(dataset)}")
-                st.subheader("Interactive graph of extracted data")
+                st.subheader("Augmented graph")
                 st.caption("Hover over a point to see its X and Y values.")
                 graph_datasets = list(st.session_state.saved_datasets)
                 if not any(
@@ -1727,6 +1804,8 @@ if uploaded_file is not None:
                     y_scale,
                     dataset.columns[0],
                     dataset.columns[1],
+                    (origin_x_value, x_end_value),
+                    (origin_y_value, y_end_value),
                 )
 
         if not current_dataset_ready:
@@ -1739,7 +1818,7 @@ if uploaded_file is not None:
                 st.button(
                     "←",
                     key="open_augmented_tab",
-                    help="Go to Dataset + augmented graph",
+                    help="Go to Augmented graph",
                     on_click=select_workspace_tab,
                     args=(dataset_tab_label,),
                 )
