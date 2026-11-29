@@ -39,14 +39,13 @@ becomes exactly one output row; there is no automatic tracing or interpolation.
 The inline line preview shows the calibrated dataset, and hovering over its
 nodes reveals their X and Y values. Line nodes must be between the origin and
 X-axis-end calibration marks; the app warns about nodes outside that span
-because their X values would be extrapolated. For Bar plots, foreground shapes
-inside the graph bounds are detected without color matching. Canvases display
-the full chart scaled to fit, while extraction uses the original image
-resolution. The app automatically corrects detected image tilts up to 10° and
-preserves the full image without cropping its corners. For Scatter plots,
-click the center of every point to include it, then choose Scatter in Graph
-settings to use those selections. Keep the graph-bounds rectangle around the
-plot; clicks outside it are ignored.
+because their X values would be extrapolated. Canvases display the full chart
+scaled to fit, while extraction uses the original image resolution. The app
+automatically corrects detected image tilts up to 10° and preserves the full
+image without cropping its corners. For Scatter plots, click the center of
+every point to include it, then choose Scatter in Graph settings to use those
+selections. Keep the graph-bounds rectangle around the plot; clicks outside it
+are ignored.
 
 Scroll over the selection canvas to zoom around the pointer, and use the
 vertical slider beside it to pan up or down. Selected points remain visible as
@@ -56,7 +55,7 @@ significant figures; choose **Manual significant figures** to set each axis
 independently. Truncation does not round up, and values with fewer than the
 selected number of significant figures remain unchanged (for example,
 `0.000000001` has one significant figure). Duplicate coordinate pairs after
-truncation are removed for Scatter and Bar datasets; Line datasets retain every
+truncation are removed for Scatter datasets; Line datasets retain every
 selected node even if truncation gives multiple nodes the same coordinates.
 Hover over a graph point to see its dataset name and X/Y values. Review the
 extracted table and display color in the axis setup tab before adding it.

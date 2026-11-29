@@ -335,55 +335,6 @@ def axis_value(pixel, calibration):
     return float(np.exp(value)) if scale == "Logarithmic" else float(value)
 
 
-def create_foreground_mask(image, bounds):
-    x0, y0, x1, y1 = bounds
-    grayscale = np.asarray(
-        image.crop((x0, y0, x1 + 1, y1 + 1)).convert("L")
-    )
-    minimum_dimension = min(grayscale.shape)
-    if minimum_dimension < 3:
-        _, mask = cv2.threshold(
-            grayscale,
-            0,
-            255,
-            cv2.THRESH_BINARY_INV | cv2.THRESH_OTSU,
-        )
-        return mask > 0
-
-    block_size = min(
-        31,
-        minimum_dimension if minimum_dimension % 2 else minimum_dimension - 1,
-    )
-    mask = cv2.adaptiveThreshold(
-        grayscale,
-        255,
-        cv2.ADAPTIVE_THRESH_GAUSSIAN_C,
-        cv2.THRESH_BINARY_INV,
-        block_size,
-        5,
-    )
-    return mask > 0
-
-
-def create_bar_foreground_mask(image, bounds):
-    mask = create_foreground_mask(image, bounds).astype(np.uint8)
-    horizontal_kernel = np.ones(
-        (1, max(15, mask.shape[1] // 8)),
-        dtype=np.uint8,
-    )
-    horizontal_lines = cv2.morphologyEx(
-        mask,
-        cv2.MORPH_OPEN,
-        horizontal_kernel,
-    )
-    mask = cv2.subtract(mask, horizontal_lines)
-    return cv2.morphologyEx(
-        mask,
-        cv2.MORPH_CLOSE,
-        np.ones((3, 1), dtype=np.uint8),
-    ) > 0
-
-
 def get_plot_bounds(canvas_result, image_width, image_height):
     canvas_data = getattr(canvas_result, "json_data", None)
     if not canvas_data:
@@ -550,6 +501,16 @@ def line_points_outside_x_calibration_range(line_points, axis_points):
     ]
 
 
+def axis_points_outside_bounds(axis_points, bounds):
+    x0, y0, x1, y1 = bounds
+    axis_point_names = ("Origin", "X-axis end", "Y-axis end")
+    return [
+        (name, point)
+        for name, point in zip(axis_point_names, axis_points)
+        if not (x0 <= point[0] <= x1 and y0 <= point[1] <= y1)
+    ]
+
+
 def display_bounds_to_image(
     bounds,
     display_width,
@@ -566,57 +527,6 @@ def display_bounds_to_image(
         min(image_width - 1, int(np.ceil((x1 + 1) * scale_x)) - 1),
         min(image_height - 1, int(np.ceil((y1 + 1) * scale_y)) - 1),
     )
-
-
-def extract_bar_dataset(
-    image,
-    bounds,
-    x_axis_label,
-    y_axis_label,
-    min_component_area,
-    x_calibration,
-    y_calibration,
-    pixel_area_scale,
-    bar_baseline,
-    foreground_mask=None,
-):
-    x0, y0, _, _ = bounds
-    mask = foreground_mask
-    if mask is None:
-        mask = create_bar_foreground_mask(image, bounds)
-
-    count, _, stats, _ = cv2.connectedComponentsWithStats(
-        mask.astype(np.uint8),
-        connectivity=8,
-    )
-    minimum_area = int(np.ceil(min_component_area * pixel_area_scale))
-    points = []
-    for component in range(1, count):
-        area = int(stats[component, cv2.CC_STAT_AREA])
-        if area < minimum_area:
-            continue
-
-        left = int(stats[component, cv2.CC_STAT_LEFT])
-        top = int(stats[component, cv2.CC_STAT_TOP])
-        width = int(stats[component, cv2.CC_STAT_WIDTH])
-        bar_x = left + (width - 1) / 2
-        bar_top = axis_value(y0 + top, y_calibration)
-        points.append(
-            (
-                axis_value(x0 + bar_x, x_calibration),
-                bar_top - bar_baseline,
-            )
-        )
-
-    x_column = x_axis_label.strip() or "X"
-    y_column = y_axis_label.strip() or "Y"
-    if x_column == y_column:
-        y_column = f"Y: {y_column}"
-
-    dataset = pd.DataFrame(points, columns=[x_column, y_column])
-    if not dataset.empty:
-        dataset.sort_values(x_column, inplace=True, ignore_index=True)
-    return dataset
 
 
 def display_plot_canvas(image, x_axis_label, y_axis_label):
@@ -912,10 +822,6 @@ if uploaded_file is not None:
     source_image, deskew_angle = deskew_image(source_image)
     image = source_image.copy()
     image.thumbnail((800, 600))
-    pixel_scale_x = source_image.width / image.width
-    pixel_scale_y = source_image.height / image.height
-    pixel_area_scale = pixel_scale_x * pixel_scale_y
-
     st.success(f"Uploaded: {uploaded_file.name}")
     if deskew_angle:
         st.info(
@@ -924,9 +830,11 @@ if uploaded_file is not None:
         )
     settings = st.sidebar
     settings.header("Graph settings")
+    if st.session_state.get("plot_type") not in (None, "Line", "Scatter"):
+        st.session_state.plot_type = None
     plot_type = settings.selectbox(
         "Plot type",
-        ["Line", "Scatter", "Bar"],
+        ["Line", "Scatter"],
         index=None,
         placeholder="Select plot type",
         key="plot_type",
@@ -968,15 +876,6 @@ if uploaded_file is not None:
             "one data point; hover over the preview nodes to see calibrated "
             "values."
         )
-    min_component_area = 3
-    if plot_type == "Bar":
-        min_component_area = settings.slider(
-            "Minimum bar area (display pixels)",
-            min_value=1,
-            max_value=100,
-            value=3,
-        )
-
     settings.subheader("Data point precision")
     rounding_mode = settings.selectbox(
         "Precision mode",
@@ -1014,16 +913,6 @@ if uploaded_file is not None:
         settings.caption(
             "Automatic precision truncates values to "
             f"{AUTO_SIGNIFICANT_FIGURES} significant figures."
-        )
-
-    bar_baseline = None
-    if plot_type == "Bar":
-        bar_baseline = settings.number_input(
-            "Custom bar baseline (Y value)",
-            value=0.0,
-        )
-        settings.caption(
-            "Bar values are calculated as the top value minus this baseline."
         )
 
     st.markdown(
@@ -1236,15 +1125,17 @@ if uploaded_file is not None:
         y_calibration = None
         calibration_error = None
         if len(selected_axis_points) == 3 and bounds is not None:
-            if any(
-                not (
-                    bounds[0] <= point[0] <= bounds[2]
-                    and bounds[1] <= point[1] <= bounds[3]
+            outside_axis_points = axis_points_outside_bounds(
+                selected_axis_points,
+                bounds,
+            )
+            if outside_axis_points:
+                details = "; ".join(
+                    f"{name} at pixel ({point[0]}, {point[1]})"
+                    for name, point in outside_axis_points
                 )
-                for point in selected_axis_points
-            ):
                 calibration_error = (
-                    "All three axis points must be inside the graph bounds."
+                    f"Axis point(s) outside graph bounds: {details}."
                 )
             elif x_scale == "Logarithmic" and min(
                 origin_x_value,
@@ -1583,28 +1474,9 @@ if uploaded_file is not None:
                     readiness_issues.append(
                         "Complete valid X- and Y-axis calibration."
                     )
-                if (
-                    plot_type == "Bar"
-                    and y_scale == "Logarithmic"
-                    and bar_baseline <= 0
-                ):
-                    readiness_issues.append(
-                        "Enter a positive baseline for a logarithmic Y axis."
-                    )
                 if not dataset_name.strip():
                     readiness_issues.append("Enter a dataset name.")
 
-                calibration_ready = (
-                    bounds is not None
-                    and not calibration_error
-                    and x_calibration is not None
-                    and y_calibration is not None
-                    and not (
-                        plot_type == "Bar"
-                        and y_scale == "Logarithmic"
-                        and bar_baseline <= 0
-                    )
-                )
                 if plot_type == "Scatter" and bounds is not None:
                     selected_points = (
                         st.session_state.selected_scatter_points
@@ -1659,36 +1531,6 @@ if uploaded_file is not None:
                             f"{len(outside_x_range)} selected line node(s) "
                             "are outside the origin-to-X-axis-end range."
                         )
-                elif plot_type == "Bar" and bounds is not None:
-                    bar_mask = create_bar_foreground_mask(
-                        source_image,
-                        bounds,
-                    )
-                    if not np.any(bar_mask):
-                        readiness_issues.append(
-                            "No foreground shapes were found inside the "
-                            "graph bounds."
-                        )
-                    elif calibration_ready:
-                        bar_dataset = extract_bar_dataset(
-                            image=source_image,
-                            bounds=bounds,
-                            x_axis_label=x_axis_label,
-                            y_axis_label=y_axis_label,
-                            min_component_area=min_component_area,
-                            x_calibration=x_calibration,
-                            y_calibration=y_calibration,
-                            pixel_area_scale=pixel_area_scale,
-                            bar_baseline=bar_baseline,
-                            foreground_mask=bar_mask,
-                        )
-                        if bar_dataset.empty:
-                            readiness_issues.append(
-                                "Foreground shapes were found, but no bar "
-                                "met the minimum bar area. Lower that "
-                                "threshold or check the graph bounds."
-                            )
-
                 if readiness_issues:
                     st.error("Dataset isn't ready to review:")
                     st.markdown(
@@ -1794,14 +1636,6 @@ if uploaded_file is not None:
                 "calibration. Check the values and selected scale."
             )
         elif (
-            plot_type == "Bar"
-            and y_scale == "Logarithmic"
-            and bar_baseline <= 0
-        ):
-            st.error(
-                "The bar baseline must be positive for a logarithmic Y axis."
-            )
-        elif (
             plot_type == "Line"
             and not st.session_state.selected_line_points
         ):
@@ -1835,41 +1669,23 @@ if uploaded_file is not None:
         elif not dataset_name.strip():
             st.error("Enter a name for the dataset.")
         else:
-            if plot_type in ("Scatter", "Line"):
-                selected_points = (
-                    st.session_state.selected_line_points
-                    if plot_type == "Line"
-                    else st.session_state.selected_scatter_points
-                )
-                dataset, outside_bounds = extract_selected_points(
-                    selected_points,
-                    bounds,
-                    x_calibration,
-                    y_calibration,
-                    x_axis_label,
-                    y_axis_label,
-                )
-                if outside_bounds:
-                    st.warning(
-                        f"Ignored {outside_bounds} selected point(s) outside "
-                        "the graph bounds."
-                    )
-            else:
-                foreground_mask = create_bar_foreground_mask(
-                    source_image,
-                    bounds,
-                )
-                dataset = extract_bar_dataset(
-                    image=source_image,
-                    bounds=bounds,
-                    x_axis_label=x_axis_label,
-                    y_axis_label=y_axis_label,
-                    min_component_area=min_component_area,
-                    x_calibration=x_calibration,
-                    y_calibration=y_calibration,
-                    pixel_area_scale=pixel_area_scale,
-                    bar_baseline=bar_baseline,
-                    foreground_mask=foreground_mask,
+            selected_points = (
+                st.session_state.selected_line_points
+                if plot_type == "Line"
+                else st.session_state.selected_scatter_points
+            )
+            dataset, outside_bounds = extract_selected_points(
+                selected_points,
+                bounds,
+                x_calibration,
+                y_calibration,
+                x_axis_label,
+                y_axis_label,
+            )
+            if outside_bounds:
+                st.warning(
+                    f"Ignored {outside_bounds} selected point(s) outside "
+                    "the graph bounds."
                 )
             dataset = truncate_data_points_to_significant_figures(
                 dataset,
@@ -1879,14 +1695,10 @@ if uploaded_file is not None:
             )
 
             if dataset.empty:
-                if plot_type in ("Scatter", "Line"):
-                    selection_type = plot_type
-                    st.info(
-                        f"Select one or more {selection_type} points inside "
-                        "the graph bounds to create the dataset."
-                    )
-                else:
-                    st.warning("No bars were found inside the selected bounds.")
+                st.info(
+                    f"Select one or more {plot_type} points inside the graph "
+                    "bounds to create the dataset."
+                )
             else:
                 st.session_state.current_dataset = {
                     "name": dataset_name.strip(),
