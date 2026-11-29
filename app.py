@@ -1,7 +1,6 @@
 import csv
 import html
 import io
-import os
 import re
 import uuid
 from decimal import Decimal, ROUND_DOWN
@@ -10,14 +9,12 @@ import altair as alt
 import cv2
 import numpy as np
 import pandas as pd
-import pytesseract
 import streamlit as st
 from PIL import Image, ImageDraw
 from streamlit_drawable_canvas import st_canvas
 
-AUTO_SIGNIFICANT_FIGURES = 3
+AUTO_SIGNIFICANT_FIGURES = 4
 MAX_DESKEW_ANGLE = 10.0
-LINE_GAP_TOLERANCE_PX = 10
 
 POINT_SELECTION_WHEEL_ZOOM_JS = """
 export default function(component) {
@@ -196,105 +193,6 @@ def parse_axis_unit(label):
     return ", ".join(value for value in units if value)
 
 
-tesseract_cmd = os.environ.get("TESSERACT_CMD", "tesseract")
-if tesseract_cmd == "tesseract" and os.name == "nt":
-    default_tesseract_cmd = os.path.join(
-        os.environ.get("ProgramFiles", r"C:\Program Files"),
-        "Tesseract-OCR",
-        "tesseract.exe",
-    )
-    if os.path.isfile(default_tesseract_cmd):
-        tesseract_cmd = default_tesseract_cmd
-pytesseract.pytesseract.tesseract_cmd = tesseract_cmd
-
-
-def parse_numeric_tick(text):
-    normalized = text.strip().replace("\u2212", "-").replace(",", "")
-    if not re.fullmatch(r"[+-]?(?:\d+(?:\.\d*)?|\.\d+)(?:[eE][+-]?\d+)?", normalized):
-        return None
-    try:
-        return float(normalized)
-    except ValueError:
-        return None
-
-
-def deduplicate_ticks(ticks):
-    unique_ticks = []
-    for tick in sorted(ticks, key=lambda item: item[0]):
-        if unique_ticks and tick[0] - unique_ticks[-1][0] <= 4:
-            if tick[2] > unique_ticks[-1][2]:
-                unique_ticks[-1] = tick
-        else:
-            unique_ticks.append(tick)
-    return (
-        [(position, value) for position, value, _, _ in unique_ticks],
-        max((decimal_places for _, _, _, decimal_places in unique_ticks), default=0),
-    )
-
-
-def read_chart_axis_ticks(image, bounds):
-    x0, y0, x1, y1 = bounds
-    ocr_scale = 2 if max(image.size) <= 3000 else 1
-    ocr_image = np.asarray(image.convert("L"))
-    if ocr_scale > 1:
-        ocr_image = cv2.resize(
-            ocr_image,
-            None,
-            fx=ocr_scale,
-            fy=ocr_scale,
-            interpolation=cv2.INTER_CUBIC,
-        )
-
-    recognized = pytesseract.image_to_data(
-        ocr_image,
-        output_type=pytesseract.Output.DICT,
-        config=(
-            "--psm 11 "
-            "-c tessedit_char_whitelist=0123456789.,+-eE"
-        ),
-    )
-
-    x_below, x_above = [], []
-    y_left, y_right = [], []
-    for index, text in enumerate(recognized["text"]):
-        value = parse_numeric_tick(text)
-        if value is None:
-            continue
-        normalized_text = text.strip().replace("\u2212", "-").replace(",", "")
-        decimal_places = max(0, -Decimal(normalized_text).as_tuple().exponent)
-        try:
-            confidence = float(recognized["conf"][index])
-        except ValueError:
-            continue
-        if confidence < 20:
-            continue
-
-        left = int(recognized["left"][index])
-        top = int(recognized["top"][index])
-        width = int(recognized["width"][index])
-        height = int(recognized["height"][index])
-        center_x = (left + width / 2) / ocr_scale
-        center_y = (top + height / 2) / ocr_scale
-        tick = (center_x, value, confidence, decimal_places)
-
-        if x0 <= center_x <= x1:
-            if center_y > y1:
-                x_below.append(tick)
-            elif center_y < y0:
-                x_above.append(tick)
-        if y0 <= center_y <= y1:
-            if center_x < x0:
-                y_left.append((center_y, value, confidence, decimal_places))
-            elif center_x > x1:
-                y_right.append((center_y, value, confidence, decimal_places))
-
-    x_tick_candidates = x_below if len(x_below) >= len(x_above) else x_above
-    y_tick_candidates = y_left if len(y_left) >= len(y_right) else y_right
-    x_ticks, x_tick_decimals = deduplicate_ticks(x_tick_candidates)
-    y_ticks, y_tick_decimals = deduplicate_ticks(y_tick_candidates)
-    return x_ticks, y_ticks, x_tick_decimals, y_tick_decimals
-
-
 def truncate_to_significant_figures(value, significant_figures):
     value = float(value)
     if value == 0 or not np.isfinite(value):
@@ -311,6 +209,7 @@ def truncate_data_points_to_significant_figures(
     dataset,
     x_significant_figures,
     y_significant_figures,
+    remove_duplicates=True,
 ):
     if dataset.empty:
         return dataset
@@ -327,7 +226,9 @@ def truncate_data_points_to_significant_figures(
             y_significant_figures,
         )
     )
-    return dataset.drop_duplicates(ignore_index=True)
+    if remove_duplicates:
+        return dataset.drop_duplicates(ignore_index=True)
+    return dataset.reset_index(drop=True)
 
 
 def display_interactive_data_graph(
@@ -406,27 +307,6 @@ def display_interactive_data_graph(
     )
 
 
-def infer_axis_scale(ticks):
-    if len(ticks) < 3 or any(value <= 0 for _, value in ticks):
-        return "Linear"
-
-    pixels = np.array([position for position, _ in ticks], dtype=float)
-    values = np.array([value for _, value in ticks], dtype=float)
-    log_values = np.log(values)
-
-    linear_fit = np.polyfit(pixels, values, 1)
-    log_fit = np.polyfit(pixels, log_values, 1)
-    linear_error = np.sqrt(np.mean((np.polyval(linear_fit, pixels) - values) ** 2))
-    log_error = np.sqrt(
-        np.mean((np.polyval(log_fit, pixels) - log_values) ** 2)
-    )
-    linear_range = max(float(np.ptp(values)), 1e-12)
-    log_range = max(float(np.ptp(log_values)), 1e-12)
-    if log_error / log_range < 0.04 and linear_error / linear_range > 0.08:
-        return "Logarithmic"
-    return "Linear"
-
-
 def fit_axis_calibration(ticks, scale):
     if len(ticks) < 2:
         return None
@@ -455,59 +335,53 @@ def axis_value(pixel, calibration):
     return float(np.exp(value)) if scale == "Logarithmic" else float(value)
 
 
-def axis_pixel(value, calibration):
-    slope, intercept, scale = calibration
-    transformed_value = np.log(value) if scale == "Logarithmic" else value
-    return float((transformed_value - intercept) / slope)
-
-
-def create_color_mask(image, bounds, selected_color, tolerance):
+def create_foreground_mask(image, bounds):
     x0, y0, x1, y1 = bounds
-    region = np.asarray(
-        image.crop((x0, y0, x1 + 1, y1 + 1)).convert("RGB")
+    grayscale = np.asarray(
+        image.crop((x0, y0, x1 + 1, y1 + 1)).convert("L")
     )
-    color = np.array(
-        [int(selected_color[i:i + 2], 16) for i in (1, 3, 5)],
-        dtype=np.int32,
+    minimum_dimension = min(grayscale.shape)
+    if minimum_dimension < 3:
+        _, mask = cv2.threshold(
+            grayscale,
+            0,
+            255,
+            cv2.THRESH_BINARY_INV | cv2.THRESH_OTSU,
+        )
+        return mask > 0
+
+    block_size = min(
+        31,
+        minimum_dimension if minimum_dimension % 2 else minimum_dimension - 1,
     )
-    difference = region.astype(np.int32) - color
-    squared_distance = np.sum(difference * difference, axis=2)
-    return squared_distance <= tolerance * tolerance
+    mask = cv2.adaptiveThreshold(
+        grayscale,
+        255,
+        cv2.ADAPTIVE_THRESH_GAUSSIAN_C,
+        cv2.THRESH_BINARY_INV,
+        block_size,
+        5,
+    )
+    return mask > 0
 
 
-def create_connected_color_mask(
-    image,
-    bounds,
-    selected_color,
-    tolerance,
-    seed_point,
-):
-    color_mask = create_color_mask(image, bounds, selected_color, tolerance)
-    x0, y0, x1, y1 = bounds
-    seed_x, seed_y = seed_point
-    if not (x0 <= seed_x <= x1 and y0 <= seed_y <= y1):
-        return np.zeros_like(color_mask)
-
-    local_x = seed_x - x0
-    local_y = seed_y - y0
-    if not color_mask[local_y, local_x]:
-        return np.zeros_like(color_mask)
-
-    bridge_kernel_size = LINE_GAP_TOLERANCE_PX + 1
-    bridge_kernel = cv2.getStructuringElement(
-        cv2.MORPH_ELLIPSE,
-        (bridge_kernel_size, bridge_kernel_size),
+def create_bar_foreground_mask(image, bounds):
+    mask = create_foreground_mask(image, bounds).astype(np.uint8)
+    horizontal_kernel = np.ones(
+        (1, max(15, mask.shape[1] // 8)),
+        dtype=np.uint8,
     )
-    bridged_mask = cv2.dilate(
-        color_mask.astype(np.uint8),
-        bridge_kernel,
+    horizontal_lines = cv2.morphologyEx(
+        mask,
+        cv2.MORPH_OPEN,
+        horizontal_kernel,
     )
-    _, labels = cv2.connectedComponents(
-        bridged_mask,
-        connectivity=8,
-    )
-    component_label = labels[local_y, local_x]
-    return color_mask & (labels == component_label)
+    mask = cv2.subtract(mask, horizontal_lines)
+    return cv2.morphologyEx(
+        mask,
+        cv2.MORPH_CLOSE,
+        np.ones((3, 1), dtype=np.uint8),
+    ) > 0
 
 
 def get_plot_bounds(canvas_result, image_width, image_height):
@@ -563,11 +437,6 @@ def get_canvas_points(canvas_result, image_width, image_height):
         pixel_y = max(0, min(image_height - 1, int(round(y))))
         points.append((pixel_x, pixel_y))
     return points
-
-
-def get_color_pick_point(canvas_result, image_width, image_height):
-    points = get_canvas_points(canvas_result, image_width, image_height)
-    return points[-1] if points else None
 
 
 def display_point_to_image(
@@ -627,7 +496,7 @@ def draw_selected_points_on_view(image, selected_points, view_bounds):
     return image
 
 
-def extract_selected_scatter_points(
+def extract_selected_points(
     selected_points,
     bounds,
     x_calibration,
@@ -635,12 +504,14 @@ def extract_selected_scatter_points(
     x_axis_label,
     y_axis_label,
 ):
-    x0, y0, x1, y1 = bounds
     data_points = []
     outside_bounds = 0
 
     for image_x, image_y in selected_points:
-        if not (x0 <= image_x <= x1 and y0 <= image_y <= y1):
+        if bounds is not None and not (
+            bounds[0] <= image_x <= bounds[2]
+            and bounds[1] <= image_y <= bounds[3]
+        ):
             outside_bounds += 1
             continue
         data_points.append(
@@ -657,8 +528,26 @@ def extract_selected_scatter_points(
 
     dataset = pd.DataFrame(data_points, columns=[x_column, y_column])
     if not dataset.empty:
-        dataset.sort_values(x_column, inplace=True, ignore_index=True)
+        dataset.sort_values(
+            x_column,
+            kind="stable",
+            inplace=True,
+            ignore_index=True,
+        )
     return dataset, outside_bounds
+
+
+def line_points_outside_x_calibration_range(line_points, axis_points):
+    if len(axis_points) < 2:
+        return []
+
+    x_start, x_end = axis_points[0][0], axis_points[1][0]
+    minimum_x, maximum_x = sorted((x_start, x_end))
+    return [
+        point
+        for point in line_points
+        if not minimum_x <= point[0] <= maximum_x
+    ]
 
 
 def display_bounds_to_image(
@@ -679,125 +568,45 @@ def display_bounds_to_image(
     )
 
 
-def extract_dataset(
+def extract_bar_dataset(
     image,
     bounds,
-    plot_type,
-    selected_color,
-    tolerance,
     x_axis_label,
     y_axis_label,
     min_component_area,
     x_calibration,
     y_calibration,
     pixel_area_scale,
-    bar_baseline=None,
-    line_point_count=None,
-    color_mask=None,
+    bar_baseline,
+    foreground_mask=None,
 ):
     x0, y0, _, _ = bounds
-    mask = color_mask
+    mask = foreground_mask
     if mask is None:
-        mask = create_color_mask(
-            image,
-            bounds,
-            selected_color,
-            tolerance,
-        )
+        mask = create_bar_foreground_mask(image, bounds)
 
-    def x_value(pixel_x):
-        return axis_value(x0 + pixel_x, x_calibration)
-
-    def y_value(pixel_y):
-        return axis_value(y0 + pixel_y, y_calibration)
-
+    count, _, stats, _ = cv2.connectedComponentsWithStats(
+        mask.astype(np.uint8),
+        connectivity=8,
+    )
+    minimum_area = int(np.ceil(min_component_area * pixel_area_scale))
     points = []
+    for component in range(1, count):
+        area = int(stats[component, cv2.CC_STAT_AREA])
+        if area < minimum_area:
+            continue
 
-    if plot_type == "Line":
-        data_columns = np.flatnonzero(np.any(mask, axis=0))
-        if line_point_count is None:
-            for local_x in data_columns:
-                matching_y = np.flatnonzero(mask[:, local_x])
-                center_y = float(np.median(matching_y))
-                points.append((x_value(local_x), y_value(center_y)))
-        elif data_columns.size:
-            center_y_values = np.array(
-                [
-                    np.median(np.flatnonzero(mask[:, local_x]))
-                    for local_x in data_columns
-                ],
-                dtype=float,
+        left = int(stats[component, cv2.CC_STAT_LEFT])
+        top = int(stats[component, cv2.CC_STAT_TOP])
+        width = int(stats[component, cv2.CC_STAT_WIDTH])
+        bar_x = left + (width - 1) / 2
+        bar_top = axis_value(y0 + top, y_calibration)
+        points.append(
+            (
+                axis_value(x0 + bar_x, x_calibration),
+                bar_top - bar_baseline,
             )
-            first_x = x_value(float(data_columns[0]))
-            last_x = x_value(float(data_columns[-1]))
-            target_x_values = np.linspace(
-                first_x,
-                last_x,
-                line_point_count,
-            )
-            target_local_x = np.array(
-                [
-                    axis_pixel(value, x_calibration) - x0
-                    for value in target_x_values
-                ],
-                dtype=float,
-            )
-            target_y = np.interp(
-                target_local_x,
-                data_columns,
-                center_y_values,
-            )
-            points.extend(
-                (float(x), y_value(float(y)))
-                for x, y in zip(target_x_values, target_y)
-            )
-    elif plot_type == "Scatter":
-        count, labels, _, _ = cv2.connectedComponentsWithStats(
-            mask.astype(np.uint8),
-            connectivity=8,
         )
-
-        pixel_y, pixel_x = np.nonzero(mask)
-        component_labels = labels[pixel_y, pixel_x]
-        areas = np.bincount(component_labels, minlength=count)
-        x_totals = np.bincount(
-            component_labels,
-            weights=pixel_x,
-            minlength=count,
-        )
-        y_totals = np.bincount(
-            component_labels,
-            weights=pixel_y,
-            minlength=count,
-        )
-        minimum_area = int(np.ceil(min_component_area * pixel_area_scale))
-
-        for component in range(1, count):
-            area = int(areas[component])
-            if area < minimum_area:
-                continue
-
-            local_x = x_totals[component] / area
-            local_y = y_totals[component] / area
-            points.append((x_value(local_x), y_value(local_y)))
-    else:
-        count, _, stats, _ = cv2.connectedComponentsWithStats(
-            mask.astype(np.uint8),
-            connectivity=8,
-        )
-
-        minimum_area = int(np.ceil(min_component_area * pixel_area_scale))
-        for component in range(1, count):
-            area = int(stats[component, cv2.CC_STAT_AREA])
-            if area < minimum_area:
-                continue
-
-            left = int(stats[component, cv2.CC_STAT_LEFT])
-            top = int(stats[component, cv2.CC_STAT_TOP])
-            width = int(stats[component, cv2.CC_STAT_WIDTH])
-            bar_x = left + (width - 1) / 2
-            bar_top = y_value(top)
-            points.append((x_value(bar_x), bar_top - bar_baseline))
 
     x_column = x_axis_label.strip() or "X"
     y_column = y_axis_label.strip() or "Y"
@@ -947,9 +756,11 @@ def display_datasets(datasets):
                     edited_data,
                     item["x_significant_figures"],
                     item["y_significant_figures"],
+                    remove_duplicates=item.get("plot_type") != "Line",
                 )
                 edited_data = edited_data.sort_values(
                     edited_data.columns[0],
+                    kind="stable",
                     ignore_index=True,
                 )
                 item["data"] = edited_data
@@ -1070,8 +881,8 @@ st.session_state.setdefault("selected_data_color", "#ff0000")
 st.session_state.setdefault("pending_dataset", None)
 st.session_state.setdefault("pending_dataset_name", "")
 st.session_state.setdefault("current_dataset", None)
-st.session_state.setdefault("axis_ocr_result", None)
-st.session_state.setdefault("axis_ocr_signature", None)
+st.session_state.setdefault("selected_axis_points", [])
+st.session_state.setdefault("axis_calibration_canvas_revision", 0)
 for saved_dataset in st.session_state.saved_datasets:
     if "id" not in saved_dataset:
         saved_dataset["id"] = uuid.uuid4().hex
@@ -1135,41 +946,32 @@ if uploaded_file is not None:
     if st.session_state.get("point_selection_image_id") != image_id:
         st.session_state.point_selection_image_id = image_id
         st.session_state.selected_scatter_points = []
-        st.session_state.selected_line_seed_point = None
+        st.session_state.selected_line_points = []
         st.session_state.point_selection_canvas_revision = 0
+        st.session_state.selected_axis_points = []
+        st.session_state.axis_calibration_canvas_revision = 0
+    st.session_state.setdefault("selected_line_points", [])
     if "dataset_name" not in st.session_state:
         st.session_state.dataset_name = uploaded_file.name.rsplit(".", 1)[0]
     if st.session_state.get("plot_bounds_image_id") != image_id:
         st.session_state.plot_bounds_image_id = image_id
         st.session_state.selected_plot_bounds = None
-        st.session_state.axis_ocr_result = None
-        st.session_state.axis_ocr_signature = None
         st.session_state.current_dataset = None
         st.session_state.dataset_name = uploaded_file.name.rsplit(".", 1)[0]
     if not st.session_state.dataset_name.strip():
         st.session_state.dataset_name = uploaded_file.name.rsplit(".", 1)[0]
     dataset_name = st.session_state.dataset_name
 
-    line_point_count = None
     if plot_type == "Line":
-        line_point_count = settings.number_input(
-            "Number of line data points",
-            min_value=2,
-            max_value=100,
-            value=100,
-            step=1,
-            key="line_data_point_count",
-        )
         settings.caption(
-            "Samples are evenly spaced across the calibrated X range; "
-            "Y values are interpolated along the detected line."
+            "Click each point you want to include. Every marked node becomes "
+            "one data point; hover over the preview nodes to see calibrated "
+            "values."
         )
-    tolerance = 20
     min_component_area = 3
-    if plot_type != "Scatter":
-        tolerance = settings.slider("Color matching tolerance", 0, 100, 20)
+    if plot_type == "Bar":
         min_component_area = settings.slider(
-            "Minimum point/bar area (display pixels)",
+            "Minimum bar area (display pixels)",
             min_value=1,
             max_value=100,
             value=3,
@@ -1265,7 +1067,7 @@ if uploaded_file is not None:
         """,
         unsafe_allow_html=True,
     )
-    setup_tab_label = "Axis calibration + graph bounds + color picker"
+    setup_tab_label = "Axis points + graph bounds + selection"
     dataset_tab_label = "Dataset + augmented graph"
     saved_datasets_tab_label = "Saved datasets"
     setup_tab, dataset_tab, saved_datasets_tab = st.tabs(
@@ -1312,252 +1114,189 @@ if uploaded_file is not None:
             st.session_state.selected_plot_bounds = None
         bounds = st.session_state.get("selected_plot_bounds")
 
-        st.subheader("Choose dataset color")
-        if plot_type == "Scatter":
-            st.caption(
-                "For Scatter plots, this color styles the dataset; select "
-                "points individually in this tab."
-            )
-        elif plot_type == "Line":
-            st.caption(
-                "Sample or choose the line color to trace, then click the "
-                "line itself in the selection canvas below."
-            )
-        else:
-            st.caption(
-                "Click the chart's data color, then choose Use sampled color."
-            )
-        color_canvas = display_point_canvas(image, "chart_color_picker")
-        color_point = get_color_pick_point(
-            color_canvas,
-            image.width,
-            image.height,
+        st.subheader("Choose dataset display color")
+        st.caption(
+            "This color only styles the dataset on the augmented graph; "
+            "it does not affect extraction."
         )
-        if color_point is not None:
-            source_color_point = display_point_to_image(
-                color_point,
-                image.width,
-                image.height,
-                source_image.width,
-                source_image.height,
-            )
-            source_color_pixel = (
-                int(round(source_color_point[0])),
-                int(round(source_color_point[1])),
-            )
-            red, green, blue = source_image.getpixel(source_color_pixel)
-            sampled_color = f"#{red:02x}{green:02x}{blue:02x}"
-            st.caption(f"Sampled color: {sampled_color}")
-            if st.button("Use sampled color"):
-                st.session_state.selected_data_color = sampled_color
         selected_color = st.color_picker(
-            (
-                "Dataset display color"
-                if plot_type == "Scatter"
-                else "Data color used for extraction"
-            ),
+            "Augmented graph color",
             key="selected_data_color",
         )
 
-        st.subheader("Axis calibration")
-        calibration_method = st.selectbox(
-            "Calibration method",
-            ["Automatic OCR", "Manual input"],
+        st.subheader("Mark axis calibration points")
+        st.caption(
+            "Click the origin, the X-axis end, then the Y-axis end. "
+            "Enter the values for those three points below."
         )
-        x_scale_options = (
-            ["Auto-detect", "Linear", "Logarithmic"]
-            if calibration_method == "Automatic OCR"
-            else ["Linear", "Logarithmic"]
-        )
-        scale_key_suffix = (
-            "ocr" if calibration_method == "Automatic OCR" else "manual"
-        )
+        selected_axis_points = st.session_state.selected_axis_points
+        if len(selected_axis_points) < 3:
+            point_names = ["origin", "X-axis end", "Y-axis end"]
+            st.caption(f"Click the {point_names[len(selected_axis_points)]}.")
+            axis_canvas_image = image.copy()
+            draw_selected_points_on_view(
+                axis_canvas_image,
+                selected_axis_points,
+                (0, 0, source_image.width, source_image.height),
+            )
+            axis_canvas_key = "axis_calibration_" + str(
+                abs(
+                    hash(
+                        (
+                            image_id,
+                            len(selected_axis_points),
+                            st.session_state.axis_calibration_canvas_revision,
+                        )
+                    )
+                )
+            )
+            axis_canvas = display_point_canvas(
+                axis_canvas_image,
+                axis_canvas_key,
+            )
+            axis_canvas_points = get_canvas_points(
+                axis_canvas,
+                image.width,
+                image.height,
+            )
+            if axis_canvas_points:
+                display_point = axis_canvas_points[-1]
+                source_point = display_point_to_image(
+                    display_point,
+                    image.width,
+                    image.height,
+                    source_image.width,
+                    source_image.height,
+                )
+                selected_axis_points.append(
+                    (int(round(source_point[0])), int(round(source_point[1])))
+                )
+                st.rerun()
+        else:
+            for point_name, point in zip(
+                ("Origin", "X-axis end", "Y-axis end"),
+                selected_axis_points,
+            ):
+                st.caption(
+                    f"{point_name}: pixel ({point[0]}, {point[1]})"
+                )
+        if selected_axis_points and st.button(
+            "Clear axis points",
+            key="clear_axis_points",
+        ):
+            st.session_state.selected_axis_points = []
+            st.session_state.axis_calibration_canvas_revision += 1
+            st.rerun()
+
+        axis_values = st.columns(4)
+        with axis_values[0]:
+            origin_x_value = st.number_input(
+                "X value at origin",
+                value=0.0,
+                format="%.10g",
+                key="axis_origin_x_value",
+            )
+        with axis_values[1]:
+            origin_y_value = st.number_input(
+                "Y value at origin",
+                value=0.0,
+                format="%.10g",
+                key="axis_origin_y_value",
+            )
+        with axis_values[2]:
+            x_end_value = st.number_input(
+                "X value at X-axis end",
+                value=1.0,
+                format="%.10g",
+                key="axis_x_end_value",
+            )
+        with axis_values[3]:
+            y_end_value = st.number_input(
+                "Y value at Y-axis end",
+                value=1.0,
+                format="%.10g",
+                key="axis_y_end_value",
+            )
+
         x_range, y_range = st.columns(2)
         with x_range:
-            x_scale_choice = st.selectbox(
+            x_scale = st.selectbox(
                 "X scale",
-                x_scale_options,
-                key=f"x_scale_choice_{scale_key_suffix}",
+                ["Linear", "Logarithmic"],
+                key="axis_x_scale",
             )
         with y_range:
-            y_scale_choice = st.selectbox(
+            y_scale = st.selectbox(
                 "Y scale",
-                x_scale_options,
-                key=f"y_scale_choice_{scale_key_suffix}",
+                ["Linear", "Logarithmic"],
+                key="axis_y_scale",
             )
 
-        x_min = x_max = y_min = y_max = None
-        if calibration_method == "Manual input":
-            st.caption(
-                "Enter the axis values at the plot rectangle edges. "
-                "Y minimum is at the bottom; Y maximum is at the top."
-            )
-            x_values, y_values = st.columns(2)
-            with x_values:
-                x_min = st.number_input(
-                    "X-axis minimum (left)",
-                    value=0.0,
-                    format="%.10g",
-                    key="manual_x_min",
-                )
-                x_max = st.number_input(
-                    "X-axis maximum (right)",
-                    value=1.0,
-                    format="%.10g",
-                    key="manual_x_max",
-                )
-            with y_values:
-                y_min = st.number_input(
-                    "Y-axis minimum (bottom)",
-                    value=0.0,
-                    format="%.10g",
-                    key="manual_y_min",
-                )
-                y_max = st.number_input(
-                    "Y-axis maximum (top)",
-                    value=1.0,
-                    format="%.10g",
-                    key="manual_y_max",
-                )
-
-        axis_signature = (image_id, bounds)
-        if st.session_state.axis_ocr_signature != axis_signature:
-            st.session_state.axis_ocr_signature = axis_signature
-            st.session_state.axis_ocr_result = None
-
-        ocr_error = None
-        if (
-            bounds is not None
-            and calibration_method == "Automatic OCR"
-            and st.button("Read chart axes with OCR")
-        ):
-            try:
-                (
-                    x_ticks,
-                    y_ticks,
-                    x_tick_decimals,
-                    y_tick_decimals,
-                ) = read_chart_axis_ticks(source_image, bounds)
-            except pytesseract.TesseractNotFoundError:
-                ocr_error = (
-                    "Tesseract OCR is not installed or not on PATH. Install it "
-                    "locally, or set the TESSERACT_CMD environment variable."
-                )
-            except pytesseract.TesseractError as error:
-                ocr_error = f"Tesseract could not read this chart: {error}"
-            else:
-                if len(x_ticks) < 2 or len(y_ticks) < 2:
-                    ocr_error = (
-                        "OCR must detect at least two numeric tick labels on "
-                        "each axis. Check that the rectangle excludes the axis "
-                        "labels and try again."
-                    )
-                    st.session_state.axis_ocr_result = None
-                else:
-                    st.session_state.axis_ocr_result = {
-                        "x_ticks": x_ticks,
-                        "y_ticks": y_ticks,
-                        "x_tick_decimals": x_tick_decimals,
-                        "y_tick_decimals": y_tick_decimals,
-                    }
-
-        if ocr_error:
-            st.error(ocr_error)
-
-        axis_ocr_result = st.session_state.axis_ocr_result
         x_calibration = None
         y_calibration = None
-        x_scale = None
-        y_scale = None
         calibration_error = None
-        if (
-            calibration_method == "Automatic OCR"
-            and axis_ocr_result is not None
-        ):
-            recognized_ticks = [
-                {"Axis": axis, "Pixel": round(pixel, 1), "Value": value}
-                for axis, ticks in (
-                    ("X", axis_ocr_result["x_ticks"]),
-                    ("Y", axis_ocr_result["y_ticks"]),
+        if len(selected_axis_points) == 3 and bounds is not None:
+            if any(
+                not (
+                    bounds[0] <= point[0] <= bounds[2]
+                    and bounds[1] <= point[1] <= bounds[3]
                 )
-                for pixel, value in ticks
-            ]
-            tick_table = st.data_editor(
-                pd.DataFrame(recognized_ticks),
-                disabled=["Axis", "Pixel"],
-                num_rows="dynamic",
-                use_container_width=True,
-                hide_index=True,
-                key=f"axis_tick_editor_{abs(hash(axis_signature))}",
-            )
-            x_ticks = [
-                (float(row["Pixel"]), float(row["Value"]))
-                for _, row in tick_table.iterrows()
-                if row["Axis"] == "X"
-                and pd.notna(row["Pixel"])
-                and pd.notna(row["Value"])
-            ]
-            y_ticks = [
-                (float(row["Pixel"]), float(row["Value"]))
-                for _, row in tick_table.iterrows()
-                if row["Axis"] == "Y"
-                and pd.notna(row["Pixel"])
-                and pd.notna(row["Value"])
-            ]
-            detected_x_scale = infer_axis_scale(x_ticks)
-            detected_y_scale = infer_axis_scale(y_ticks)
-            x_scale = (
-                detected_x_scale
-                if x_scale_choice == "Auto-detect"
-                else x_scale_choice
-            )
-            y_scale = (
-                detected_y_scale
-                if y_scale_choice == "Auto-detect"
-                else y_scale_choice
-            )
-            x_calibration = fit_axis_calibration(x_ticks, x_scale)
-            y_calibration = fit_axis_calibration(y_ticks, y_scale)
-
-            st.caption(
-                f"Detected scales — X: {detected_x_scale}; Y: {detected_y_scale}. "
-                "Edit any misread tick values before extraction."
-            )
-        elif calibration_method == "Manual input" and bounds is not None:
-            x0, y0, x1, y1 = bounds
-            x_scale = x_scale_choice
-            y_scale = y_scale_choice
-            if x_min >= x_max:
-                calibration_error = "X-axis minimum must be less than its maximum."
-            elif y_min >= y_max:
-                calibration_error = "Y-axis minimum must be less than its maximum."
-            elif x_scale == "Logarithmic" and x_min <= 0:
+                for point in selected_axis_points
+            ):
                 calibration_error = (
-                    "X-axis values must be positive for a logarithmic scale."
+                    "All three axis points must be inside the graph bounds."
                 )
-            elif y_scale == "Logarithmic" and y_min <= 0:
+            elif x_scale == "Logarithmic" and min(
+                origin_x_value,
+                x_end_value,
+            ) <= 0:
                 calibration_error = (
-                    "Y-axis values must be positive for a logarithmic scale."
+                    "X-axis calibration values must be positive for a "
+                    "logarithmic scale."
+                )
+            elif y_scale == "Logarithmic" and min(
+                origin_y_value,
+                y_end_value,
+            ) <= 0:
+                calibration_error = (
+                    "Y-axis calibration values must be positive for a "
+                    "logarithmic scale."
                 )
             else:
+                origin_point, x_end_point, y_end_point = selected_axis_points
                 x_calibration = fit_axis_calibration(
-                    [(x0, x_min), (x1, x_max)],
+                    [
+                        (origin_point[0], origin_x_value),
+                        (x_end_point[0], x_end_value),
+                    ],
                     x_scale,
                 )
                 y_calibration = fit_axis_calibration(
-                    [(y1, y_min), (y0, y_max)],
+                    [
+                        (origin_point[1], origin_y_value),
+                        (y_end_point[1], y_end_value),
+                    ],
                     y_scale,
                 )
+                if x_calibration is None or y_calibration is None:
+                    calibration_error = (
+                        "Each axis end must differ from its origin in both "
+                        "pixel position and value."
+                    )
+        elif bounds is not None and len(selected_axis_points) < 3:
+            calibration_error = (
+                "Mark the origin, X-axis end, and Y-axis end to calibrate."
+            )
 
         if calibration_error:
             st.error(calibration_error)
 
         if plot_type in (None, "Scatter", "Line"):
             if plot_type == "Line":
-                st.subheader("Select a line to trace")
+                st.subheader("Mark line data nodes")
                 st.caption(
-                    "Choose the line color with the picker above, then click "
-                    "the line itself. Gaps up to 10 pixels are bridged."
+                    "Click each node to include it in the dataset. Every "
+                    "selected node becomes one calibrated data point."
                 )
             elif plot_type == "Scatter":
                 st.subheader("Scatter point selection")
@@ -1577,6 +1316,33 @@ if uploaded_file is not None:
                     "bounds will be ignored."
                 )
 
+            st.markdown(
+                f"""
+                <style>
+                .st-key-point_selection_vertical_pan {{
+                    position: relative;
+                    width: 40px !important;
+                    min-width: 40px !important;
+                    height: {image.height}px !important;
+                    min-height: {image.height}px !important;
+                    overflow: visible !important;
+                    z-index: 2;
+                }}
+                .st-key-point_selection_vertical_pan [data-testid="stSlider"] {{
+                    position: absolute;
+                    top: 50% !important;
+                    left: 50% !important;
+                    width: {image.height}px !important;
+                    transform: translate(
+                        -50%,
+                        calc(-50% + {image.height / 2}px)
+                    ) rotate(-90deg);
+                    transform-origin: center;
+                }}
+                </style>
+                """,
+                unsafe_allow_html=True,
+            )
             wheel_key = "point_selection_wheel_zoom_" + str(
                 abs(hash((image_id, source_image.size)))
             )
@@ -1608,13 +1374,35 @@ if uploaded_file is not None:
                     int(round(float(view_state.get("left", 0.0)))),
                 ),
             )
-            crop_top = max(
+            max_crop_top = max(0, source_image.height - crop_height)
+            initial_crop_top = max(
                 0,
                 min(
-                    source_image.height - crop_height,
+                    max_crop_top,
                     int(round(float(view_state.get("top", 0.0)))),
                 ),
             )
+            pan_key = "selection_vertical_pan_" + str(
+                abs(hash((image_id, crop_height)))
+            )
+            selection_header = st.empty()
+            selection_column, pan_column = st.columns(
+                [15, 1],
+                vertical_alignment="center",
+            )
+            with pan_column:
+                with st.container(key="point_selection_vertical_pan"):
+                    crop_top = st.slider(
+                        "Vertical pan",
+                        min_value=0,
+                        max_value=max(1, max_crop_top),
+                        value=initial_crop_top,
+                        step=1,
+                        key=pan_key,
+                        help="Pan the selection view vertically.",
+                        label_visibility="collapsed",
+                        disabled=max_crop_top == 0,
+                    )
             point_selection_view_bounds = (
                 crop_left,
                 crop_top,
@@ -1633,10 +1421,7 @@ if uploaded_file is not None:
             ).resize(image.size, Image.Resampling.LANCZOS)
 
             if plot_type == "Line":
-                line_seed_point = st.session_state.selected_line_seed_point
-                selected_markers = (
-                    [line_seed_point] if line_seed_point is not None else []
-                )
+                selected_markers = st.session_state.selected_line_points
             else:
                 selected_markers = st.session_state.selected_scatter_points
             draw_selected_points_on_view(
@@ -1659,7 +1444,7 @@ if uploaded_file is not None:
                     )
                 )
             )
-            with st.container(key="point_selection_canvas"):
+            with selection_header.container():
                 get_point_selection_wheel_zoom_component()(
                     key=wheel_key,
                     data={
@@ -1672,14 +1457,16 @@ if uploaded_file is not None:
                     height=1,
                 )
                 st.caption(
-                    f"Zoom: {scatter_zoom:.1f}x. Scroll over the chart to "
-                    "zoom around the pointer. Zooming large images may take "
-                    "a moment."
+                    f"Zoom: {scatter_zoom:.1f}x. Scroll over the chart "
+                    "to zoom around the pointer. Use the vertical slider "
+                    "to pan up and down."
                 )
-                scatter_canvas = display_point_canvas(
-                    selection_image,
-                    selection_canvas_key,
-                )
+            with selection_column:
+                with st.container(key="point_selection_canvas"):
+                    scatter_canvas = display_point_canvas(
+                        selection_image,
+                        selection_canvas_key,
+                    )
             visible_points = get_canvas_points(
                 scatter_canvas,
                 image.width,
@@ -1692,20 +1479,21 @@ if uploaded_file is not None:
                     point_selection_view_bounds,
                 )
                 if plot_type == "Line":
-                    st.session_state.selected_line_seed_point = image_point
+                    if image_point not in st.session_state.selected_line_points:
+                        st.session_state.selected_line_points.append(image_point)
                 elif image_point not in st.session_state.selected_scatter_points:
                     st.session_state.selected_scatter_points.append(image_point)
 
             if plot_type == "Line":
-                line_seed_point = st.session_state.selected_line_seed_point
-                if line_seed_point is None:
-                    st.caption("No line selected yet.")
+                line_points = st.session_state.selected_line_points
+                if not line_points:
+                    st.caption("No line nodes selected yet.")
                 else:
                     st.caption(
-                        "Line seed selected at pixel "
-                        f"({line_seed_point[0]}, {line_seed_point[1]})."
+                        f"Selected line nodes: {len(line_points)}. "
+                        "Each node becomes one data row."
                     )
-                clear_label = "Clear selected line"
+                clear_label = "Clear selected line nodes"
                 clear_key = "clear_selected_line"
             else:
                 st.caption(
@@ -1717,11 +1505,64 @@ if uploaded_file is not None:
 
             if st.button(clear_label, key=clear_key):
                 if plot_type == "Line":
-                    st.session_state.selected_line_seed_point = None
+                    st.session_state.selected_line_points = []
                 else:
                     st.session_state.selected_scatter_points = []
                 st.session_state.point_selection_canvas_revision += 1
                 st.rerun()
+
+            if (
+                plot_type == "Line"
+                and line_points
+                and x_calibration is not None
+                and y_calibration is not None
+                and not calibration_error
+            ):
+                preview_data, _ = extract_selected_points(
+                    line_points,
+                    None,
+                    x_calibration,
+                    y_calibration,
+                    x_axis_label,
+                    y_axis_label,
+                )
+                preview_data = truncate_data_points_to_significant_figures(
+                    preview_data,
+                    int(x_significant_figures),
+                    int(y_significant_figures),
+                    remove_duplicates=False,
+                )
+                st.subheader("Line data preview")
+                st.caption(
+                    "Hover over each node to inspect its calibrated X and Y "
+                    "values."
+                )
+                outside_x_range = line_points_outside_x_calibration_range(
+                    line_points,
+                    selected_axis_points,
+                )
+                if outside_x_range:
+                    st.warning(
+                        f"{len(outside_x_range)} selected line node(s) are "
+                        "outside the origin-to-X-axis-end range. Their X "
+                        "values are extrapolated; clear the selection and "
+                        "reselect nodes within the calibrated range."
+                    )
+                display_interactive_data_graph(
+                    [
+                        {
+                            "name": dataset_name.strip() or "Line preview",
+                            "data": preview_data,
+                            "color": selected_color,
+                            "plot_type": "Line",
+                        }
+                    ],
+                    "Line",
+                    x_scale,
+                    y_scale,
+                    preview_data.columns[0],
+                    preview_data.columns[1],
+                )
 
         st.subheader("Review dataset")
         if st.button(
@@ -1735,14 +1576,6 @@ if uploaded_file is not None:
                 if bounds is None:
                     readiness_issues.append(
                         "Draw graph bounds around the plot area."
-                    )
-                if (
-                    calibration_method == "Automatic OCR"
-                    and axis_ocr_result is None
-                ):
-                    readiness_issues.append(
-                        ocr_error
-                        or "Run OCR to detect the axis values."
                     )
                 if calibration_error:
                     readiness_issues.append(calibration_error)
@@ -1766,10 +1599,6 @@ if uploaded_file is not None:
                     and not calibration_error
                     and x_calibration is not None
                     and y_calibration is not None
-                    and not (
-                        calibration_method == "Automatic OCR"
-                        and axis_ocr_result is None
-                    )
                     and not (
                         plot_type == "Bar"
                         and y_scale == "Logarithmic"
@@ -1798,57 +1627,52 @@ if uploaded_file is not None:
                         else:
                             readiness_issues.append(
                                 "Select at least one Scatter point in the "
-                                "Axis calibration tab."
+                                "axis setup tab."
                             )
                 elif plot_type == "Line":
-                    seed_point = st.session_state.selected_line_seed_point
-                    if seed_point is None:
+                    line_points = st.session_state.selected_line_points
+                    if not line_points:
                         readiness_issues.append(
-                            "Choose the line color, then click a point on the "
-                            "line in the Axis calibration tab."
+                            "Select at least one line node in the selection "
+                            "canvas."
                         )
-                    elif bounds is not None and not (
-                        bounds[0] <= seed_point[0] <= bounds[2]
-                        and bounds[1] <= seed_point[1] <= bounds[3]
+                    elif bounds is not None and any(
+                        not (
+                            bounds[0] <= point[0] <= bounds[2]
+                            and bounds[1] <= point[1] <= bounds[3]
+                        )
+                        for point in line_points
                     ):
                         readiness_issues.append(
-                            "The selected line point is outside the graph "
-                            "bounds. Click the line inside the bounds."
+                            "One or more selected line nodes are outside the "
+                            "graph bounds. Clear the selection and reselect "
+                            "nodes, or redraw the bounds."
                         )
-                    elif bounds is not None:
-                        line_mask = create_connected_color_mask(
-                            source_image,
-                            bounds,
-                            selected_color,
-                            tolerance,
-                            seed_point,
+                    outside_x_range = (
+                        line_points_outside_x_calibration_range(
+                            line_points,
+                            st.session_state.selected_axis_points,
                         )
-                        if not np.any(line_mask):
-                            readiness_issues.append(
-                                "No pixels near the selected point match the "
-                                "chosen line color and tolerance. Sample the "
-                                "line color again or increase the color "
-                                "matching tolerance."
-                            )
+                    )
+                    if outside_x_range:
+                        readiness_issues.append(
+                            f"{len(outside_x_range)} selected line node(s) "
+                            "are outside the origin-to-X-axis-end range."
+                        )
                 elif plot_type == "Bar" and bounds is not None:
-                    bar_mask = create_color_mask(
+                    bar_mask = create_bar_foreground_mask(
                         source_image,
                         bounds,
-                        selected_color,
-                        tolerance,
                     )
                     if not np.any(bar_mask):
                         readiness_issues.append(
-                            "No pixels inside the graph bounds match the "
-                            "selected data color and tolerance."
+                            "No foreground shapes were found inside the "
+                            "graph bounds."
                         )
                     elif calibration_ready:
-                        bar_dataset = extract_dataset(
+                        bar_dataset = extract_bar_dataset(
                             image=source_image,
                             bounds=bounds,
-                            plot_type=plot_type,
-                            selected_color=selected_color,
-                            tolerance=tolerance,
                             x_axis_label=x_axis_label,
                             y_axis_label=y_axis_label,
                             min_component_area=min_component_area,
@@ -1856,14 +1680,13 @@ if uploaded_file is not None:
                             y_calibration=y_calibration,
                             pixel_area_scale=pixel_area_scale,
                             bar_baseline=bar_baseline,
-                            line_point_count=line_point_count,
-                            color_mask=bar_mask,
+                            foreground_mask=bar_mask,
                         )
                         if bar_dataset.empty:
                             readiness_issues.append(
-                                "Matching pixels were found, but no bar met "
-                                "the minimum point/bar area. Lower that "
-                                "threshold or check the selected color."
+                                "Foreground shapes were found, but no bar "
+                                "met the minimum bar area. Lower that "
+                                "threshold or check the graph bounds."
                             )
 
                 if readiness_issues:
@@ -1943,7 +1766,7 @@ if uploaded_file is not None:
                 st.button(
                     "←",
                     key="open_setup_tab",
-                    help="Go to Axis calibration + graph bounds + color picker",
+                    help="Go to axis points, graph bounds, and selections",
                     on_click=select_workspace_tab,
                     args=(setup_tab_label,),
                 )
@@ -1960,18 +1783,9 @@ if uploaded_file is not None:
             st.info("Select a plot type in Graph settings to extract data.")
         elif bounds is None:
             st.info(
-                "Use the Axis calibration + graph bounds + color picker tab "
+                "Use the axis setup tab "
                 "to select the plot area."
             )
-        elif (
-            calibration_method == "Automatic OCR"
-            and axis_ocr_result is None
-        ):
-            if not ocr_error:
-                st.info(
-                    "Select Read chart axes with OCR in the Axis calibration "
-                    "tab to calibrate the axes."
-                )
         elif calibration_error:
             st.error(calibration_error)
         elif x_calibration is None or y_calibration is None:
@@ -1989,32 +1803,46 @@ if uploaded_file is not None:
             )
         elif (
             plot_type == "Line"
-            and st.session_state.selected_line_seed_point is None
+            and not st.session_state.selected_line_points
         ):
             st.info(
-                "Choose the line color with the picker, then click the line "
-                "in the Axis calibration tab."
+                "Select one or more line nodes in the axis setup tab."
             )
         elif (
             plot_type == "Line"
-            and not (
-                bounds[0]
-                <= st.session_state.selected_line_seed_point[0]
-                <= bounds[2]
-                and bounds[1]
-                <= st.session_state.selected_line_seed_point[1]
-                <= bounds[3]
+            and any(
+                not (
+                    bounds[0] <= point[0] <= bounds[2]
+                    and bounds[1] <= point[1] <= bounds[3]
+                )
+                for point in st.session_state.selected_line_points
             )
         ):
             st.warning(
-                "Select a point on the line inside the graph bounds."
+                "Every selected line node must be inside the graph bounds."
+            )
+        elif (
+            plot_type == "Line"
+            and line_points_outside_x_calibration_range(
+                st.session_state.selected_line_points,
+                st.session_state.selected_axis_points,
+            )
+        ):
+            st.warning(
+                "Every selected line node must be between the origin and "
+                "X-axis end."
             )
         elif not dataset_name.strip():
             st.error("Enter a name for the dataset.")
         else:
-            if plot_type == "Scatter":
-                dataset, outside_bounds = extract_selected_scatter_points(
-                    st.session_state.selected_scatter_points,
+            if plot_type in ("Scatter", "Line"):
+                selected_points = (
+                    st.session_state.selected_line_points
+                    if plot_type == "Line"
+                    else st.session_state.selected_scatter_points
+                )
+                dataset, outside_bounds = extract_selected_points(
+                    selected_points,
                     bounds,
                     x_calibration,
                     y_calibration,
@@ -2027,27 +1855,13 @@ if uploaded_file is not None:
                         "the graph bounds."
                     )
             else:
-                if plot_type == "Line":
-                    color_mask = create_connected_color_mask(
-                        source_image,
-                        bounds,
-                        selected_color,
-                        tolerance,
-                        st.session_state.selected_line_seed_point,
-                    )
-                else:
-                    color_mask = create_color_mask(
-                        source_image,
-                        bounds,
-                        selected_color,
-                        tolerance,
-                    )
-                dataset = extract_dataset(
+                foreground_mask = create_bar_foreground_mask(
+                    source_image,
+                    bounds,
+                )
+                dataset = extract_bar_dataset(
                     image=source_image,
                     bounds=bounds,
-                    plot_type=plot_type,
-                    selected_color=selected_color,
-                    tolerance=tolerance,
                     x_axis_label=x_axis_label,
                     y_axis_label=y_axis_label,
                     min_component_area=min_component_area,
@@ -2055,31 +1869,24 @@ if uploaded_file is not None:
                     y_calibration=y_calibration,
                     pixel_area_scale=pixel_area_scale,
                     bar_baseline=bar_baseline,
-                    line_point_count=line_point_count,
-                    color_mask=color_mask,
+                    foreground_mask=foreground_mask,
                 )
             dataset = truncate_data_points_to_significant_figures(
                 dataset,
                 int(x_significant_figures),
                 int(y_significant_figures),
+                remove_duplicates=plot_type != "Line",
             )
 
             if dataset.empty:
-                if plot_type == "Scatter":
+                if plot_type in ("Scatter", "Line"):
+                    selection_type = plot_type
                     st.info(
-                        "Select one or more points inside the graph bounds "
-                        "to create the Scatter dataset."
-                    )
-                elif plot_type == "Line":
-                    st.warning(
-                        "No connected pixels matched the selected line and "
-                        "data color. Check the color picker and tolerance, "
-                        "then click the line again."
+                        f"Select one or more {selection_type} points inside "
+                        "the graph bounds to create the dataset."
                     )
                 else:
-                    st.warning(
-                        "No matching data pixels found inside the selected bounds."
-                    )
+                    st.warning("No bars were found inside the selected bounds.")
             else:
                 st.session_state.current_dataset = {
                     "name": dataset_name.strip(),
