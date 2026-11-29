@@ -1293,7 +1293,6 @@ if uploaded_file is not None:
                         y_scale,
                         selected_color,
                     )
-                    st.subheader("Dataset")
                     st.dataframe(dataset, use_container_width=True)
 
         if not current_dataset_ready:
