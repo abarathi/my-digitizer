@@ -1,7 +1,7 @@
 import html
 import os
 import re
-from decimal import Decimal
+from decimal import Decimal, ROUND_DOWN
 
 import altair as alt
 import cv2
@@ -12,12 +12,18 @@ import streamlit as st
 from PIL import Image
 from streamlit_drawable_canvas import st_canvas
 
+AUTO_SIGNIFICANT_FIGURES = 3
+
 
 def upload_file():
     return st.file_uploader(
         "Upload an image",
         type=["gif", "tif", "tiff", "jpg", "jpeg", "png", "webp"],
     )
+
+
+def select_workspace_tab(tab_label):
+    st.session_state["workspace_tabs"] = tab_label
 
 
 def parse_axis_unit(label):
@@ -124,29 +130,19 @@ def read_chart_axis_ticks(image, bounds):
     return x_ticks, y_ticks, x_tick_decimals, y_tick_decimals
 
 
-def round_data_points(dataset, x_decimals=None, y_decimals=None):
-    if dataset.empty:
-        return dataset
-
-    if x_decimals is not None:
-        dataset.iloc[:, 0] = dataset.iloc[:, 0].round(x_decimals)
-    if y_decimals is not None:
-        dataset.iloc[:, 1] = dataset.iloc[:, 1].round(y_decimals)
-    return dataset.drop_duplicates(ignore_index=True)
-
-
-def round_to_significant_figures(value, significant_figures):
+def truncate_to_significant_figures(value, significant_figures):
     value = float(value)
     if value == 0 or not np.isfinite(value):
         return value
 
-    decimal_places = significant_figures - 1 - int(
-        np.floor(np.log10(abs(value)))
+    decimal_value = Decimal(str(value))
+    precision = Decimal(1).scaleb(
+        decimal_value.copy_abs().adjusted() - significant_figures + 1
     )
-    return round(value, decimal_places)
+    return float(decimal_value.quantize(precision, rounding=ROUND_DOWN))
 
 
-def round_data_points_to_significant_figures(
+def truncate_data_points_to_significant_figures(
     dataset,
     x_significant_figures,
     y_significant_figures,
@@ -155,13 +151,13 @@ def round_data_points_to_significant_figures(
         return dataset
 
     dataset.iloc[:, 0] = dataset.iloc[:, 0].map(
-        lambda value: round_to_significant_figures(
+        lambda value: truncate_to_significant_figures(
             value,
             x_significant_figures,
         )
     )
     dataset.iloc[:, 1] = dataset.iloc[:, 1].map(
-        lambda value: round_to_significant_figures(
+        lambda value: truncate_to_significant_figures(
             value,
             y_significant_figures,
         )
@@ -270,6 +266,98 @@ def axis_pixel(value, calibration):
     slope, intercept, scale = calibration
     transformed_value = np.log(value) if scale == "Logarithmic" else value
     return float((transformed_value - intercept) / slope)
+
+
+def create_color_mask(image, bounds, selected_color, tolerance):
+    x0, y0, x1, y1 = bounds
+    region = np.asarray(
+        image.crop((x0, y0, x1 + 1, y1 + 1)).convert("RGB")
+    )
+    color = np.array(
+        [int(selected_color[i:i + 2], 16) for i in (1, 3, 5)],
+        dtype=np.int32,
+    )
+    difference = region.astype(np.int32) - color
+    squared_distance = np.sum(difference * difference, axis=2)
+    return squared_distance <= tolerance * tolerance
+
+
+def find_points_off_detected_line(
+    dataset,
+    color_mask,
+    bounds,
+    x_calibration,
+    y_calibration,
+    existing_points=None,
+):
+    if dataset.empty:
+        return []
+
+    existing_points = existing_points or set()
+    x0, _, _, _ = bounds
+    data_columns = np.flatnonzero(np.any(color_mask, axis=0))
+    if data_columns.size == 0:
+        return list(range(1, len(dataset) + 1))
+
+    center_y_values = np.array(
+        [
+            np.median(np.flatnonzero(color_mask[:, column]))
+            for column in data_columns
+        ],
+        dtype=float,
+    )
+    tolerance_pixels = color_mask.shape[0] * 0.01
+    invalid_rows = []
+
+    for row_number, (x_value, y_value) in enumerate(
+        dataset.itertuples(index=False, name=None),
+        start=1,
+    ):
+        try:
+            x_value = float(x_value)
+            y_value = float(y_value)
+            if (
+                not np.isfinite(x_value)
+                or not np.isfinite(y_value)
+                or (
+                    x_calibration[2] == "Logarithmic"
+                    and x_value <= 0
+                )
+                or (
+                    y_calibration[2] == "Logarithmic"
+                    and y_value <= 0
+                )
+            ):
+                invalid_rows.append(row_number)
+                continue
+
+            if (x_value, y_value) in existing_points:
+                continue
+
+            local_x = axis_pixel(x_value, x_calibration) - x0
+            local_y = axis_pixel(y_value, y_calibration) - bounds[1]
+        except (OverflowError, TypeError, ValueError):
+            invalid_rows.append(row_number)
+            continue
+
+        if (
+            not np.isfinite(local_x)
+            or not np.isfinite(local_y)
+            or local_x < data_columns[0]
+            or local_x > data_columns[-1]
+        ):
+            invalid_rows.append(row_number)
+            continue
+
+        detected_y = np.interp(
+            local_x,
+            data_columns,
+            center_y_values,
+        )
+        if abs(local_y - detected_y) > tolerance_pixels:
+            invalid_rows.append(row_number)
+
+    return invalid_rows
 
 
 def get_plot_bounds(canvas_result, image_width, image_height):
@@ -381,21 +469,17 @@ def extract_dataset(
     pixel_area_scale,
     bar_baseline=None,
     line_point_count=None,
+    color_mask=None,
 ):
-    x0, y0, x1, y1 = bounds
-    region = np.asarray(
-        image.crop((x0, y0, x1 + 1, y1 + 1)).convert("RGB")
-    )
-
-    color = np.array(
-        [int(selected_color[i:i + 2], 16) for i in (1, 3, 5)],
-        dtype=np.int32,
-    )
-    difference = region.astype(np.int32) - color
-    squared_distance = np.sum(difference * difference, axis=2)
-    mask = squared_distance <= tolerance * tolerance
-
-    _, region_width = mask.shape
+    x0, y0, _, _ = bounds
+    mask = color_mask
+    if mask is None:
+        mask = create_color_mask(
+            image,
+            bounds,
+            selected_color,
+            tolerance,
+        )
 
     def x_value(pixel_x):
         return axis_value(x0 + pixel_x, x_calibration)
@@ -577,32 +661,10 @@ def add_saved_dataset(name, dataset):
     )
 
 
-@st.dialog("Confirm dataset")
-def confirm_dataset_dialog():
-    pending = st.session_state.get("pending_dataset")
-    if pending is None:
-        st.info("No dataset is awaiting confirmation.")
-        return
-
-    st.write(f"**Dataset:** {pending['name']}")
-    st.write(f"**Color used:** {pending['color']}")
-    st.dataframe(pending["data"], use_container_width=True)
-
-    confirm_column, cancel_column = st.columns(2)
-    with confirm_column:
-        if st.button("Confirm and add"):
-            add_saved_dataset(pending["name"], pending["data"])
-            st.session_state.pending_dataset = None
-            st.rerun()
-    with cancel_column:
-        if st.button("Cancel"):
-            st.session_state.pending_dataset = None
-            st.rerun()
-
-
 st.session_state.setdefault("saved_datasets", [])
 st.session_state.setdefault("selected_data_color", "#ff0000")
 st.session_state.setdefault("pending_dataset", None)
+st.session_state.setdefault("current_dataset", None)
 st.session_state.setdefault("axis_ocr_result", None)
 st.session_state.setdefault("axis_ocr_signature", None)
 
@@ -617,18 +679,20 @@ if uploaded_file is not None:
     pixel_area_scale = pixel_scale_x * pixel_scale_y
 
     st.success(f"Uploaded: {uploaded_file.name}")
-    st.subheader("Axis labels")
+    settings = st.sidebar
+    settings.header("Graph settings")
+    settings.subheader("Axis labels")
 
-    x_axis_label = st.text_input("X-axis label", value="X-axis")
-    y_axis_label = st.text_input("Y-axis label", value="Y-axis")
+    x_axis_label = settings.text_input("X-axis label", value="X-axis")
+    y_axis_label = settings.text_input("Y-axis label", value="Y-axis")
     x_unit = parse_axis_unit(x_axis_label)
     y_unit = parse_axis_unit(y_axis_label)
-    st.caption(
+    settings.caption(
         f"Units from parentheses — X: {x_unit or 'not specified'}; "
         f"Y: {y_unit or 'not specified'}"
     )
 
-    dataset_name = st.text_input(
+    dataset_name = settings.text_input(
         "Dataset name",
         value=uploaded_file.name.rsplit(".", 1)[0],
     )
@@ -638,11 +702,12 @@ if uploaded_file is not None:
         st.session_state.selected_plot_bounds = None
         st.session_state.axis_ocr_result = None
         st.session_state.axis_ocr_signature = None
+        st.session_state.current_dataset = None
 
-    plot_type = st.selectbox("Plot type", ["Line", "Scatter", "Bar"])
+    plot_type = settings.selectbox("Plot type", ["Line", "Scatter", "Bar"])
     line_point_count = None
     if plot_type == "Line":
-        line_point_count = st.number_input(
+        line_point_count = settings.number_input(
             "Number of line data points",
             min_value=2,
             max_value=1000,
@@ -650,88 +715,31 @@ if uploaded_file is not None:
             step=1,
             key="line_data_point_count",
         )
-        st.caption(
+        settings.caption(
             "Samples are evenly spaced across the calibrated X range; "
             "Y values are interpolated along the detected line."
         )
-    tolerance = st.slider("Color matching tolerance", 0, 100, 20)
-    min_component_area = st.slider(
+    tolerance = settings.slider("Color matching tolerance", 0, 100, 20)
+    min_component_area = settings.slider(
         "Minimum point/bar area (display pixels)",
         min_value=1,
         max_value=100,
         value=3,
     )
 
-    st.subheader("Axis calibration")
-    calibration_method = st.selectbox(
-        "Calibration method",
-        ["Automatic OCR", "Manual input"],
+    settings.subheader("Data point precision")
+    rounding_mode = settings.selectbox(
+        "Precision mode",
+        [
+            f"Automatic ({AUTO_SIGNIFICANT_FIGURES} significant figures)",
+            "Manual significant figures",
+        ],
     )
-    x_scale_options = (
-        ["Auto-detect", "Linear", "Logarithmic"]
-        if calibration_method == "Automatic OCR"
-        else ["Linear", "Logarithmic"]
-    )
-    scale_key_suffix = (
-        "ocr" if calibration_method == "Automatic OCR" else "manual"
-    )
-    x_range, y_range = st.columns(2)
-    with x_range:
-        x_scale_choice = st.selectbox(
-            "X scale",
-            x_scale_options,
-            key=f"x_scale_choice_{scale_key_suffix}",
-        )
-    with y_range:
-        y_scale_choice = st.selectbox(
-            "Y scale",
-            x_scale_options,
-            key=f"y_scale_choice_{scale_key_suffix}",
-        )
-
-    x_min = x_max = y_min = y_max = None
-    if calibration_method == "Manual input":
-        st.caption(
-            "Enter the axis values at the plot rectangle edges. "
-            "Y minimum is at the bottom; Y maximum is at the top."
-        )
-        x_values, y_values = st.columns(2)
-        with x_values:
-            x_min = st.number_input(
-                "X-axis minimum (left)",
-                value=0.0,
-                format="%.10g",
-                key="manual_x_min",
-            )
-            x_max = st.number_input(
-                "X-axis maximum (right)",
-                value=1.0,
-                format="%.10g",
-                key="manual_x_max",
-            )
-        with y_values:
-            y_min = st.number_input(
-                "Y-axis minimum (bottom)",
-                value=0.0,
-                format="%.10g",
-                key="manual_y_min",
-            )
-            y_max = st.number_input(
-                "Y-axis maximum (top)",
-                value=1.0,
-                format="%.10g",
-                key="manual_y_max",
-            )
-    st.subheader("Data point rounding")
-    rounding_mode = st.selectbox(
-        "Rounding precision",
-        ["Automatic", "Manual significant figures"],
-    )
-    x_manual_significant_figures = y_manual_significant_figures = None
+    x_significant_figures = y_significant_figures = AUTO_SIGNIFICANT_FIGURES
     if rounding_mode == "Manual significant figures":
-        x_rounding, y_rounding = st.columns(2)
+        x_rounding, y_rounding = settings.columns(2)
         with x_rounding:
-            x_manual_significant_figures = st.number_input(
+            x_significant_figures = st.number_input(
                 "X significant figures",
                 min_value=1,
                 max_value=15,
@@ -740,7 +748,7 @@ if uploaded_file is not None:
                 key="x_manual_significant_figures",
             )
         with y_rounding:
-            y_manual_significant_figures = st.number_input(
+            y_significant_figures = st.number_input(
                 "Y significant figures",
                 min_value=1,
                 max_value=15,
@@ -748,169 +756,101 @@ if uploaded_file is not None:
                 step=1,
                 key="y_manual_significant_figures",
             )
+        settings.caption(
+            "Values beyond the selected significant figures are truncated, "
+            "not rounded."
+        )
     else:
-        st.caption(
-            "Automatic rounding uses one fewer decimal place than OCR tick "
-            "labels; manual axis calibration keeps full precision."
+        settings.caption(
+            "Automatic precision truncates values to "
+            f"{AUTO_SIGNIFICANT_FIGURES} significant figures."
         )
 
     bar_baseline = None
     if plot_type == "Bar":
-        bar_baseline = st.number_input("Custom bar baseline (Y value)", value=0.0)
-        st.caption("Bar values are calculated as the top value minus this baseline.")
-
-    st.subheader("Mark the graph bounds")
-    st.caption("Draw a rectangle around the plot area, excluding the surrounding labels and margins.")
-    canvas = display_plot_canvas(image, x_axis_label, y_axis_label)
-    display_bounds = get_plot_bounds(canvas, image.width, image.height)
-    detected_bounds = (
-        display_bounds_to_image(
-            display_bounds,
-            image.width,
-            image.height,
-            source_image.width,
-            source_image.height,
+        bar_baseline = settings.number_input(
+            "Custom bar baseline (Y value)",
+            value=0.0,
         )
-        if display_bounds is not None
-        else None
+        settings.caption(
+            "Bar values are calculated as the top value minus this baseline."
+        )
+
+    st.markdown(
+        """
+        <style>
+        .st-key-open_dataset_tab,
+        .st-key-open_setup_tab {
+            position: fixed;
+            top: 50%;
+            bottom: auto;
+            transform: translateY(-50%);
+            z-index: 1000;
+        }
+        .st-key-open_dataset_tab {
+            right: 1.25rem;
+        }
+        .st-key-open_setup_tab {
+            left: 22rem;
+        }
+        .st-key-open_dataset_tab button,
+        .st-key-open_setup_tab button {
+            min-width: 5rem;
+            min-height: 6rem;
+            border-radius: 0.5rem;
+            font-size: 2.5rem;
+            box-shadow: 0 2px 8px rgba(0, 0, 0, 0.25);
+        }
+        @media (max-width: 768px) {
+            .st-key-open_setup_tab {
+                left: 1.25rem;
+            }
+        }
+        </style>
+        """,
+        unsafe_allow_html=True,
     )
-    canvas_data = getattr(canvas, "json_data", None)
-    if detected_bounds is not None:
-        st.session_state.selected_plot_bounds = detected_bounds
-    elif canvas_data is not None:
-        st.session_state.selected_plot_bounds = None
-    bounds = st.session_state.get("selected_plot_bounds")
-
-    axis_signature = (image_id, bounds)
-    if st.session_state.axis_ocr_signature != axis_signature:
-        st.session_state.axis_ocr_signature = axis_signature
-        st.session_state.axis_ocr_result = None
-
-    ocr_error = None
-    if (
-        bounds is not None
-        and calibration_method == "Automatic OCR"
-        and st.button("Read chart axes with OCR")
-    ):
-        try:
-            (
-                x_ticks,
-                y_ticks,
-                x_tick_decimals,
-                y_tick_decimals,
-            ) = read_chart_axis_ticks(source_image, bounds)
-        except pytesseract.TesseractNotFoundError:
-            ocr_error = (
-                "Tesseract OCR is not installed or not on PATH. Install it "
-                "locally, or set the TESSERACT_CMD environment variable."
-            )
-        except pytesseract.TesseractError as error:
-            ocr_error = f"Tesseract could not read this chart: {error}"
-        else:
-            if len(x_ticks) < 2 or len(y_ticks) < 2:
-                ocr_error = (
-                    "OCR must detect at least two numeric tick labels on "
-                    "each axis. Check that the rectangle excludes the axis "
-                    "labels and try again."
+    setup_tab_label = "Axis calibration + graph bounds + color picker"
+    dataset_tab_label = "Dataset + augmented graph"
+    setup_tab, dataset_tab = st.tabs(
+        [setup_tab_label, dataset_tab_label],
+        key="workspace_tabs",
+        on_change="rerun",
+    )
+    with setup_tab:
+        if setup_tab.open:
+            _, next_tab_column = st.columns([12, 1])
+            with next_tab_column:
+                st.button(
+                    "→",
+                    key="open_dataset_tab",
+                    help="Go to Dataset + augmented graph",
+                    on_click=select_workspace_tab,
+                    args=(dataset_tab_label,),
                 )
-                st.session_state.axis_ocr_result = None
-            else:
-                st.session_state.axis_ocr_result = {
-                    "x_ticks": x_ticks,
-                    "y_ticks": y_ticks,
-                    "x_tick_decimals": x_tick_decimals,
-                    "y_tick_decimals": y_tick_decimals,
-                }
-
-    if ocr_error:
-        st.error(ocr_error)
-
-    axis_ocr_result = st.session_state.axis_ocr_result
-    x_calibration = None
-    y_calibration = None
-    x_scale = None
-    y_scale = None
-    calibration_error = None
-    if (
-        calibration_method == "Automatic OCR"
-        and axis_ocr_result is not None
-    ):
-        recognized_ticks = [
-            {"Axis": axis, "Pixel": round(pixel, 1), "Value": value}
-            for axis, ticks in (
-                ("X", axis_ocr_result["x_ticks"]),
-                ("Y", axis_ocr_result["y_ticks"]),
+        st.subheader("Mark the graph bounds")
+        st.caption("Draw a rectangle around the plot area, excluding the surrounding labels and margins.")
+        canvas = display_plot_canvas(image, x_axis_label, y_axis_label)
+        display_bounds = get_plot_bounds(canvas, image.width, image.height)
+        detected_bounds = (
+            display_bounds_to_image(
+                display_bounds,
+                image.width,
+                image.height,
+                source_image.width,
+                source_image.height,
             )
-            for pixel, value in ticks
-        ]
-        tick_table = st.data_editor(
-            pd.DataFrame(recognized_ticks),
-            disabled=["Axis", "Pixel"],
-            num_rows="dynamic",
-            use_container_width=True,
-            hide_index=True,
-            key=f"axis_tick_editor_{abs(hash(axis_signature))}",
+            if display_bounds is not None
+            else None
         )
-        x_ticks = [
-            (float(row["Pixel"]), float(row["Value"]))
-            for _, row in tick_table.iterrows()
-            if row["Axis"] == "X"
-            and pd.notna(row["Pixel"])
-            and pd.notna(row["Value"])
-        ]
-        y_ticks = [
-            (float(row["Pixel"]), float(row["Value"]))
-            for _, row in tick_table.iterrows()
-            if row["Axis"] == "Y"
-            and pd.notna(row["Pixel"])
-            and pd.notna(row["Value"])
-        ]
-        detected_x_scale = infer_axis_scale(x_ticks)
-        detected_y_scale = infer_axis_scale(y_ticks)
-        x_scale = (
-            detected_x_scale
-            if x_scale_choice == "Auto-detect"
-            else x_scale_choice
-        )
-        y_scale = (
-            detected_y_scale
-            if y_scale_choice == "Auto-detect"
-            else y_scale_choice
-        )
-        x_calibration = fit_axis_calibration(x_ticks, x_scale)
-        y_calibration = fit_axis_calibration(y_ticks, y_scale)
+        canvas_data = getattr(canvas, "json_data", None)
+        if detected_bounds is not None:
+            st.session_state.selected_plot_bounds = detected_bounds
+        elif canvas_data is not None:
+            st.session_state.selected_plot_bounds = None
+        bounds = st.session_state.get("selected_plot_bounds")
 
-        st.caption(
-            f"Detected scales — X: {detected_x_scale}; Y: {detected_y_scale}. "
-            "Edit any misread tick values before extraction."
-        )
-    elif calibration_method == "Manual input" and bounds is not None:
-        x0, y0, x1, y1 = bounds
-        x_scale = x_scale_choice
-        y_scale = y_scale_choice
-        if x_min >= x_max:
-            calibration_error = "X-axis minimum must be less than its maximum."
-        elif y_min >= y_max:
-            calibration_error = "Y-axis minimum must be less than its maximum."
-        elif x_scale == "Logarithmic" and x_min <= 0:
-            calibration_error = (
-                "X-axis values must be positive for a logarithmic scale."
-            )
-        elif y_scale == "Logarithmic" and y_min <= 0:
-            calibration_error = (
-                "Y-axis values must be positive for a logarithmic scale."
-            )
-        else:
-            x_calibration = fit_axis_calibration(
-                [(x0, x_min), (x1, x_max)],
-                x_scale,
-            )
-            y_calibration = fit_axis_calibration(
-                [(y1, y_min), (y0, y_max)],
-                y_scale,
-            )
-
-    with st.expander("Pick data color from chart"):
+        st.subheader("Pick data color from chart")
         st.caption("Click the chart's data color, then choose Use sampled color.")
         color_canvas = display_point_canvas(image, "chart_color_picker")
         color_point = get_color_pick_point(
@@ -935,97 +875,439 @@ if uploaded_file is not None:
             st.caption(f"Sampled color: {sampled_color}")
             if st.button("Use sampled color"):
                 st.session_state.selected_data_color = sampled_color
-    selected_color = st.color_picker(
-        "Data color used for extraction",
-        key="selected_data_color",
-    )
+        selected_color = st.color_picker(
+            "Data color used for extraction",
+            key="selected_data_color",
+        )
 
-    if bounds is None:
-        st.info("Draw a rectangle around the graph’s plot area to extract data.")
-    elif (
-        calibration_method == "Automatic OCR"
-        and axis_ocr_result is None
-    ):
-        if not ocr_error:
-            st.info("Select Read chart axes with OCR to calibrate the axes.")
-    elif calibration_error:
-        st.error(calibration_error)
-    elif x_calibration is None or y_calibration is None:
-        st.error(
-            "The axis values are inconsistent or cannot be used for "
-            "calibration. Check the values and selected scale."
+        st.subheader("Axis calibration")
+        calibration_method = st.selectbox(
+            "Calibration method",
+            ["Automatic OCR", "Manual input"],
         )
-    elif (
-        plot_type == "Bar"
-        and y_scale == "Logarithmic"
-        and bar_baseline <= 0
-    ):
-        st.error("The bar baseline must be positive for a logarithmic Y axis.")
-    elif not dataset_name.strip():
-        st.error("Enter a name for the dataset.")
-    else:
-        dataset = extract_dataset(
-            image=source_image,
-            bounds=bounds,
-            plot_type=plot_type,
-            selected_color=selected_color,
-            tolerance=tolerance,
-            x_axis_label=x_axis_label,
-            y_axis_label=y_axis_label,
-            min_component_area=min_component_area,
-            x_calibration=x_calibration,
-            y_calibration=y_calibration,
-            pixel_area_scale=pixel_area_scale,
-            bar_baseline=bar_baseline,
-            line_point_count=line_point_count,
+        x_scale_options = (
+            ["Auto-detect", "Linear", "Logarithmic"]
+            if calibration_method == "Automatic OCR"
+            else ["Linear", "Logarithmic"]
         )
-        if rounding_mode == "Manual significant figures":
-            dataset = round_data_points_to_significant_figures(
-                dataset,
-                int(x_manual_significant_figures),
-                int(y_manual_significant_figures),
+        scale_key_suffix = (
+            "ocr" if calibration_method == "Automatic OCR" else "manual"
+        )
+        x_range, y_range = st.columns(2)
+        with x_range:
+            x_scale_choice = st.selectbox(
+                "X scale",
+                x_scale_options,
+                key=f"x_scale_choice_{scale_key_suffix}",
             )
-        elif calibration_method == "Automatic OCR":
-            x_decimals = max(
-                0,
-                (axis_ocr_result or {}).get("x_tick_decimals", 0) - 1,
-            )
-            y_decimals = max(
-                0,
-                (axis_ocr_result or {}).get("y_tick_decimals", 0) - 1,
-            )
-        else:
-            x_decimals = y_decimals = None
-        if rounding_mode == "Automatic":
-            dataset = round_data_points(
-                dataset,
-                x_decimals,
-                y_decimals,
+        with y_range:
+            y_scale_choice = st.selectbox(
+                "Y scale",
+                x_scale_options,
+                key=f"y_scale_choice_{scale_key_suffix}",
             )
 
-        if dataset.empty:
-            st.warning("No matching data pixels found inside the selected bounds.")
-        else:
-            st.subheader("Interactive graph of extracted data")
-            st.caption("Hover over a point to see its X and Y values.")
-            display_interactive_data_graph(
-                dataset,
-                plot_type,
-                x_scale,
-                y_scale,
-                selected_color,
+        x_min = x_max = y_min = y_max = None
+        if calibration_method == "Manual input":
+            st.caption(
+                "Enter the axis values at the plot rectangle edges. "
+                "Y minimum is at the bottom; Y maximum is at the top."
             )
-            if st.button("Review dataset before adding"):
+            x_values, y_values = st.columns(2)
+            with x_values:
+                x_min = st.number_input(
+                    "X-axis minimum (left)",
+                    value=0.0,
+                    format="%.10g",
+                    key="manual_x_min",
+                )
+                x_max = st.number_input(
+                    "X-axis maximum (right)",
+                    value=1.0,
+                    format="%.10g",
+                    key="manual_x_max",
+                )
+            with y_values:
+                y_min = st.number_input(
+                    "Y-axis minimum (bottom)",
+                    value=0.0,
+                    format="%.10g",
+                    key="manual_y_min",
+                )
+                y_max = st.number_input(
+                    "Y-axis maximum (top)",
+                    value=1.0,
+                    format="%.10g",
+                    key="manual_y_max",
+                )
+
+        axis_signature = (image_id, bounds)
+        if st.session_state.axis_ocr_signature != axis_signature:
+            st.session_state.axis_ocr_signature = axis_signature
+            st.session_state.axis_ocr_result = None
+
+        ocr_error = None
+        if (
+            bounds is not None
+            and calibration_method == "Automatic OCR"
+            and st.button("Read chart axes with OCR")
+        ):
+            try:
+                (
+                    x_ticks,
+                    y_ticks,
+                    x_tick_decimals,
+                    y_tick_decimals,
+                ) = read_chart_axis_ticks(source_image, bounds)
+            except pytesseract.TesseractNotFoundError:
+                ocr_error = (
+                    "Tesseract OCR is not installed or not on PATH. Install it "
+                    "locally, or set the TESSERACT_CMD environment variable."
+                )
+            except pytesseract.TesseractError as error:
+                ocr_error = f"Tesseract could not read this chart: {error}"
+            else:
+                if len(x_ticks) < 2 or len(y_ticks) < 2:
+                    ocr_error = (
+                        "OCR must detect at least two numeric tick labels on "
+                        "each axis. Check that the rectangle excludes the axis "
+                        "labels and try again."
+                    )
+                    st.session_state.axis_ocr_result = None
+                else:
+                    st.session_state.axis_ocr_result = {
+                        "x_ticks": x_ticks,
+                        "y_ticks": y_ticks,
+                        "x_tick_decimals": x_tick_decimals,
+                        "y_tick_decimals": y_tick_decimals,
+                    }
+
+        if ocr_error:
+            st.error(ocr_error)
+
+        axis_ocr_result = st.session_state.axis_ocr_result
+        x_calibration = None
+        y_calibration = None
+        x_scale = None
+        y_scale = None
+        calibration_error = None
+        if (
+            calibration_method == "Automatic OCR"
+            and axis_ocr_result is not None
+        ):
+            recognized_ticks = [
+                {"Axis": axis, "Pixel": round(pixel, 1), "Value": value}
+                for axis, ticks in (
+                    ("X", axis_ocr_result["x_ticks"]),
+                    ("Y", axis_ocr_result["y_ticks"]),
+                )
+                for pixel, value in ticks
+            ]
+            tick_table = st.data_editor(
+                pd.DataFrame(recognized_ticks),
+                disabled=["Axis", "Pixel"],
+                num_rows="dynamic",
+                use_container_width=True,
+                hide_index=True,
+                key=f"axis_tick_editor_{abs(hash(axis_signature))}",
+            )
+            x_ticks = [
+                (float(row["Pixel"]), float(row["Value"]))
+                for _, row in tick_table.iterrows()
+                if row["Axis"] == "X"
+                and pd.notna(row["Pixel"])
+                and pd.notna(row["Value"])
+            ]
+            y_ticks = [
+                (float(row["Pixel"]), float(row["Value"]))
+                for _, row in tick_table.iterrows()
+                if row["Axis"] == "Y"
+                and pd.notna(row["Pixel"])
+                and pd.notna(row["Value"])
+            ]
+            detected_x_scale = infer_axis_scale(x_ticks)
+            detected_y_scale = infer_axis_scale(y_ticks)
+            x_scale = (
+                detected_x_scale
+                if x_scale_choice == "Auto-detect"
+                else x_scale_choice
+            )
+            y_scale = (
+                detected_y_scale
+                if y_scale_choice == "Auto-detect"
+                else y_scale_choice
+            )
+            x_calibration = fit_axis_calibration(x_ticks, x_scale)
+            y_calibration = fit_axis_calibration(y_ticks, y_scale)
+
+            st.caption(
+                f"Detected scales — X: {detected_x_scale}; Y: {detected_y_scale}. "
+                "Edit any misread tick values before extraction."
+            )
+        elif calibration_method == "Manual input" and bounds is not None:
+            x0, y0, x1, y1 = bounds
+            x_scale = x_scale_choice
+            y_scale = y_scale_choice
+            if x_min >= x_max:
+                calibration_error = "X-axis minimum must be less than its maximum."
+            elif y_min >= y_max:
+                calibration_error = "Y-axis minimum must be less than its maximum."
+            elif x_scale == "Logarithmic" and x_min <= 0:
+                calibration_error = (
+                    "X-axis values must be positive for a logarithmic scale."
+                )
+            elif y_scale == "Logarithmic" and y_min <= 0:
+                calibration_error = (
+                    "Y-axis values must be positive for a logarithmic scale."
+                )
+            else:
+                x_calibration = fit_axis_calibration(
+                    [(x0, x_min), (x1, x_max)],
+                    x_scale,
+                )
+                y_calibration = fit_axis_calibration(
+                    [(y1, y_min), (y0, y_max)],
+                    y_scale,
+                )
+
+        if calibration_error:
+            st.error(calibration_error)
+
+        st.subheader("Review dataset")
+        if st.button(
+            "Review dataset before adding",
+            key="review_dataset",
+        ):
+            current_dataset = st.session_state.current_dataset
+            if current_dataset is None:
+                st.warning("No valid dataset is ready to review.")
+            else:
                 st.session_state.pending_dataset = {
-                    "name": dataset_name.strip(),
-                    "data": dataset.copy(),
-                    "color": selected_color,
+                    "name": current_dataset["name"],
+                    "data": current_dataset["data"].copy(),
+                    "color": current_dataset["color"],
                 }
 
-if st.session_state.pending_dataset is not None:
-    confirm_dataset_dialog()
+        pending_dataset = st.session_state.pending_dataset
+        if pending_dataset is not None:
+            st.write(f"**Dataset:** {pending_dataset['name']}")
+            st.write(f"**Color used:** {pending_dataset['color']}")
+            st.dataframe(
+                pending_dataset["data"],
+                use_container_width=True,
+            )
 
-if st.session_state.saved_datasets:
+            confirm_column, cancel_column = st.columns(2)
+            with confirm_column:
+                if st.button("Confirm and add", key="confirm_dataset"):
+                    add_saved_dataset(
+                        pending_dataset["name"],
+                        pending_dataset["data"],
+                    )
+                    st.session_state.pending_dataset = None
+                    st.rerun()
+            with cancel_column:
+                if st.button("Cancel", key="cancel_dataset"):
+                    st.session_state.pending_dataset = None
+                    st.rerun()
+
+    with dataset_tab:
+        if dataset_tab.open:
+            previous_tab_column, _ = st.columns([1, 12])
+            with previous_tab_column:
+                st.button(
+                    "←",
+                    key="open_setup_tab",
+                    help="Go to Axis calibration + graph bounds + color picker",
+                    on_click=select_workspace_tab,
+                    args=(setup_tab_label,),
+                )
+        current_dataset_ready = False
+        if bounds is None:
+            st.info(
+                "Use the Axis calibration + graph bounds + color picker tab "
+                "to select the plot area."
+            )
+        elif (
+            calibration_method == "Automatic OCR"
+            and axis_ocr_result is None
+        ):
+            if not ocr_error:
+                st.info(
+                    "Select Read chart axes with OCR in the Axis calibration "
+                    "tab to calibrate the axes."
+                )
+        elif calibration_error:
+            st.error(calibration_error)
+        elif x_calibration is None or y_calibration is None:
+            st.error(
+                "The axis values are inconsistent or cannot be used for "
+                "calibration. Check the values and selected scale."
+            )
+        elif (
+            plot_type == "Bar"
+            and y_scale == "Logarithmic"
+            and bar_baseline <= 0
+        ):
+            st.error(
+                "The bar baseline must be positive for a logarithmic Y axis."
+            )
+        elif not dataset_name.strip():
+            st.error("Enter a name for the dataset.")
+        else:
+            color_mask = create_color_mask(
+                source_image,
+                bounds,
+                selected_color,
+                tolerance,
+            )
+            dataset = extract_dataset(
+                image=source_image,
+                bounds=bounds,
+                plot_type=plot_type,
+                selected_color=selected_color,
+                tolerance=tolerance,
+                x_axis_label=x_axis_label,
+                y_axis_label=y_axis_label,
+                min_component_area=min_component_area,
+                x_calibration=x_calibration,
+                y_calibration=y_calibration,
+                pixel_area_scale=pixel_area_scale,
+                bar_baseline=bar_baseline,
+                line_point_count=line_point_count,
+                color_mask=color_mask,
+            )
+            dataset = truncate_data_points_to_significant_figures(
+                dataset,
+                int(x_significant_figures),
+                int(y_significant_figures),
+            )
+
+            point_edit_error = None
+            if dataset.empty:
+                st.warning("No matching data pixels found inside the selected bounds.")
+            else:
+                if plot_type == "Line":
+                    st.subheader("Adjust line data points")
+                    st.caption(
+                        "Add a row with + or delete a row from its row menu. "
+                        "New or edited points must be within 1% of the plot "
+                        "height from the detected line."
+                    )
+                    point_editor_signature = (
+                        image_id,
+                        bounds,
+                        selected_color,
+                        tolerance,
+                        line_point_count,
+                        x_calibration,
+                        y_calibration,
+                        dataset.to_csv(index=False),
+                    )
+                    existing_points = {
+                        (float(x_value), float(y_value))
+                        for x_value, y_value in dataset.itertuples(
+                            index=False,
+                            name=None,
+                        )
+                    }
+                    edited_dataset = st.data_editor(
+                        dataset,
+                        num_rows="dynamic",
+                        use_container_width=True,
+                        hide_index=True,
+                        key=(
+                            "line_data_points_"
+                            f"{abs(hash(point_editor_signature))}"
+                        ),
+                    )
+                    edited_dataset = edited_dataset.apply(
+                        pd.to_numeric,
+                        errors="coerce",
+                    )
+                    missing_values = edited_dataset.isna()
+                    incomplete_rows = (
+                        missing_values.any(axis=1)
+                        & ~missing_values.all(axis=1)
+                    )
+                    if incomplete_rows.any():
+                        row_numbers = (
+                            np.flatnonzero(incomplete_rows.to_numpy()) + 1
+                        ).tolist()
+                        point_edit_error = (
+                            "Complete or delete partially filled row(s): "
+                            f"{row_numbers}."
+                        )
+                    else:
+                        edited_points = edited_dataset.loc[
+                            ~missing_values.all(axis=1)
+                        ].reset_index(drop=True)
+                        edited_points = truncate_data_points_to_significant_figures(
+                            edited_points,
+                            int(x_significant_figures),
+                            int(y_significant_figures),
+                        )
+                        invalid_rows = find_points_off_detected_line(
+                            edited_points,
+                            color_mask,
+                            bounds,
+                            x_calibration,
+                            y_calibration,
+                            existing_points,
+                        )
+                        if invalid_rows:
+                            point_edit_error = (
+                                "Point row(s) "
+                                f"{invalid_rows} must be within 1% of the plot "
+                                "height from the detected line and within its "
+                                "X range."
+                            )
+                        else:
+                            dataset = edited_points.drop_duplicates(
+                                ignore_index=True
+                            )
+                            dataset.sort_values(
+                                dataset.columns[0],
+                                inplace=True,
+                                ignore_index=True,
+                            )
+
+                if point_edit_error:
+                    st.error(point_edit_error)
+                elif dataset.empty:
+                    st.warning("No data points remain in the dataset.")
+                else:
+                    st.session_state.current_dataset = {
+                        "name": dataset_name.strip(),
+                        "data": dataset.copy(),
+                        "color": selected_color,
+                    }
+                    current_dataset_ready = True
+                    st.caption(f"Data points: {len(dataset)}")
+                    st.subheader("Interactive graph of extracted data")
+                    st.caption("Hover over a point to see its X and Y values.")
+                    display_interactive_data_graph(
+                        dataset,
+                        plot_type,
+                        x_scale,
+                        y_scale,
+                        selected_color,
+                    )
+                    st.subheader("Dataset")
+                    st.dataframe(dataset, use_container_width=True)
+
+        if not current_dataset_ready:
+            st.session_state.current_dataset = None
+        if st.session_state.saved_datasets:
+            st.subheader("Saved datasets")
+            if st.button("Clear saved datasets"):
+                st.session_state.saved_datasets.clear()
+            else:
+                display_datasets(st.session_state.saved_datasets)
+else:
+    st.session_state.current_dataset = None
+
+if uploaded_file is None and st.session_state.saved_datasets:
     st.subheader("Saved datasets")
     if st.button("Clear saved datasets"):
         st.session_state.saved_datasets.clear()
