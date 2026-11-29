@@ -69,8 +69,11 @@ Hover over a graph point to see its dataset name and X/Y values.
 Review the extracted table and color on the graph-bounds tab before adding it.
 With an image loaded, confirmed datasets appear in the third, **Saved datasets**
 tab. It lists only confirmed datasets; there you can rename a dataset, add or
-delete its points, delete the dataset, or download it as a CSV. The augmented
-graph overlays saved datasets with the current extraction. Datasets are kept in
-ascending X-axis order, including after points are added or edited. When no
-image is loaded, saved datasets remain available on the page. Select
+delete its points, delete the dataset, or download it individually. **Download
+everything as CSV** exports all saved datasets in side-by-side X/Y column
+pairs, with dataset names and axis labels in two header rows; shorter datasets
+have blank trailing cells. The augmented graph overlays saved datasets with
+the current extraction. Datasets are kept in ascending X-axis order, including
+after points are added or edited. When no image is loaded, saved datasets
+remain available on the page. Select
 **Clear saved datasets** to remove all session results.

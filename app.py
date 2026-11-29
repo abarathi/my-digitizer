@@ -1,4 +1,6 @@
+import csv
 import html
+import io
 import os
 import re
 import uuid
@@ -853,7 +855,44 @@ def display_point_canvas(image, key):
     )
 
 
+def create_combined_datasets_csv(datasets):
+    output = io.StringIO(newline="")
+    writer = csv.writer(output)
+
+    dataset_headers = []
+    column_headers = []
+    for item in datasets:
+        dataset_headers.extend([item["name"], ""])
+        column_headers.extend(
+            [str(column) for column in item["data"].columns]
+        )
+
+    writer.writerow(dataset_headers)
+    writer.writerow(column_headers)
+
+    row_count = max(len(item["data"]) for item in datasets)
+    for row_index in range(row_count):
+        combined_row = []
+        for item in datasets:
+            data = item["data"]
+            if row_index < len(data):
+                combined_row.extend(data.iloc[row_index].tolist())
+            else:
+                combined_row.extend(["", ""])
+        writer.writerow(combined_row)
+
+    return output.getvalue()
+
+
 def display_datasets(datasets):
+    st.download_button(
+        "Download everything as CSV",
+        data=create_combined_datasets_csv(datasets).encode("utf-8"),
+        file_name="all_datasets.csv",
+        mime="text/csv",
+        key="download_all_datasets",
+    )
+
     for item in datasets:
         name_key = f"saved_dataset_name_{item['id']}"
         item.setdefault("edit_revision", 0)
