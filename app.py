@@ -16,6 +16,7 @@ from streamlit_drawable_canvas import st_canvas
 AUTO_SIGNIFICANT_FIGURES = 4
 MAX_DESKEW_ANGLE = 10.0
 AXIS_POINT_BOUNDS_TOLERANCE = 0.05
+DATA_POINT_BOUNDS_TOLERANCE = 0.025
 
 POINT_SELECTION_WHEEL_ZOOM_JS = """
 export default function(component) {
@@ -523,6 +524,38 @@ def axis_points_outside_bounds(axis_points, bounds):
             and y0 - y_tolerance <= point[1] <= y1 + y_tolerance
         )
     ]
+
+
+def snap_point_to_bounds(point, bounds, tolerance):
+    x0, y0, x1, y1 = bounds
+    x_tolerance = (x1 - x0) * tolerance
+    y_tolerance = (y1 - y0) * tolerance
+    x, y = point
+
+    if abs(x - x0) <= x_tolerance:
+        x = x0
+    elif abs(x - x1) <= x_tolerance:
+        x = x1
+    if abs(y - y0) <= y_tolerance:
+        y = y0
+    elif abs(y - y1) <= y_tolerance:
+        y = y1
+    return x, y
+
+
+def snap_point_to_corner(point, bounds, tolerance):
+    x0, y0, x1, y1 = bounds
+    x_tolerance = (x1 - x0) * tolerance
+    y_tolerance = (y1 - y0) * tolerance
+    x, y = point
+
+    for corner in ((x0, y0), (x0, y1), (x1, y0), (x1, y1)):
+        if (
+            abs(x - corner[0]) <= x_tolerance
+            and abs(y - corner[1]) <= y_tolerance
+        ):
+            return corner
+    return point
 
 
 def display_bounds_to_image(
@@ -1035,7 +1068,8 @@ if uploaded_file is not None:
         st.subheader("Mark axis calibration points")
         st.caption(
             "Click the origin, the X-axis end, then the Y-axis end. "
-            "Enter the values for those three points below."
+            "Points within 5% of both bounds dimensions near a corner snap "
+            "to that corner. Enter the values for those three points below."
         )
         selected_axis_points = st.session_state.selected_axis_points
         if len(selected_axis_points) < 3:
@@ -1076,6 +1110,12 @@ if uploaded_file is not None:
                     source_image.width,
                     source_image.height,
                 )
+                if bounds is not None:
+                    source_point = snap_point_to_corner(
+                        source_point,
+                        bounds,
+                        AXIS_POINT_BOUNDS_TOLERANCE,
+                    )
                 selected_axis_points.append(
                     (int(round(source_point[0])), int(round(source_point[1])))
                 )
@@ -1207,13 +1247,16 @@ if uploaded_file is not None:
                 st.subheader("Mark line data nodes")
                 st.caption(
                     "Click each node to include it in the dataset. Every "
-                    "selected node becomes one calibrated data point."
+                    "selected node becomes one calibrated data point. Nodes "
+                    "within 2.5% of the bounds' width or height snap to the "
+                    "nearest edge."
                 )
             elif plot_type == "Scatter":
                 st.subheader("Scatter point selection")
                 st.caption(
                     "Click the center of each point to include it. Clicks "
-                    "outside the graph bounds are ignored."
+                    "within 2.5% of a graph-bounds edge snap to the nearest "
+                    "edge; clicks farther outside are ignored."
                 )
             else:
                 st.subheader("Scatter point selection")
@@ -1391,6 +1434,12 @@ if uploaded_file is not None:
                     image.size,
                     point_selection_view_bounds,
                 )
+                if bounds is not None:
+                    image_point = snap_point_to_bounds(
+                        image_point,
+                        bounds,
+                        DATA_POINT_BOUNDS_TOLERANCE,
+                    )
                 if plot_type == "Line":
                     if image_point not in st.session_state.selected_line_points:
                         st.session_state.selected_line_points.append(image_point)

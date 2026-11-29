@@ -30,14 +30,16 @@ chart color.
 Draw a rectangle around the plot area, then click the origin, the X-axis end,
 and the Y-axis end in that order. Enter the X and Y values at the origin, the X
 value at the X-axis end, and the Y value at the Y-axis end. Choose linear or
-logarithmic scale separately for each axis. Axis calibration points may be up
-to 5% of the graph-bounds width or height beyond the corresponding edge. The
-color picker only changes how the dataset appears on the augmented graph; it
-does not affect extraction. Data previews and the
-augmented graph use the calibrated axis-value ranges.
+logarithmic scale separately for each axis. Axis calibration points within 5%
+of both graph-bounds dimensions near a corner snap to that corner; points more
+than 5% outside remain invalid. The color picker only changes how the dataset
+appears on the augmented graph; it does not affect extraction. Data previews
+and the augmented graph use the calibrated axis-value ranges.
 
 For Line plots, click each node in the selection canvas. Every selected node
 becomes exactly one output row; there is no automatic tracing or interpolation.
+Selected Line and Scatter points within 2.5% of a graph-bounds edge snap to the
+nearest edge.
 To remove one node without clearing the rest, choose it under **Line node to
 delete** and click **Delete selected line node**.
 The inline line preview shows the calibrated dataset, and hovering over its
