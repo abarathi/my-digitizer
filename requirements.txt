@@ -1,5 +1,6 @@
 numpy
 opencv-python-headless
+altair>=5.0
 pandas
 Pillow
 pytesseract

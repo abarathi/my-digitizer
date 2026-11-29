@@ -35,10 +35,13 @@ For line plots, choose 2–1000 output points sampled evenly across the calibrat
 X range; Y values are interpolated between detected line pixels.
 Canvases display the full chart scaled to fit, while extraction uses the original
 image resolution. Use **Pick data color from chart** to choose the series
-color. Extracted coordinates are rounded to one fewer decimal place than the
-most precise OCR tick labels on each axis (at least whole-number precision);
-choose **Manual decimal places** to set X/Y rounding precision yourself.
-Duplicate coordinate pairs after rounding are removed.
+color. In **Automatic** rounding mode, extracted coordinates are rounded to one
+fewer decimal place than the most precise OCR tick labels on each axis (at
+least whole-number precision); with manual axis calibration, automatic mode
+keeps full precision. Choose **Manual significant figures** to set X/Y
+precision independently. Duplicate coordinate pairs after rounding are
+removed. An interactive graph displays the extracted data points; hover over
+any point to see its X and Y values.
 Review the extracted table and color in the confirmation dialog before adding
 it. Saved datasets appear in tabs, where you can view or download each one as a
 CSV. Select **Clear saved datasets** to remove the session's results.

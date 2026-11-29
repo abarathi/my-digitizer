@@ -3,6 +3,7 @@ import os
 import re
 from decimal import Decimal
 
+import altair as alt
 import cv2
 import numpy as np
 import pandas as pd
@@ -132,6 +133,88 @@ def round_data_points(dataset, x_decimals=None, y_decimals=None):
     if y_decimals is not None:
         dataset.iloc[:, 1] = dataset.iloc[:, 1].round(y_decimals)
     return dataset.drop_duplicates(ignore_index=True)
+
+
+def round_to_significant_figures(value, significant_figures):
+    value = float(value)
+    if value == 0 or not np.isfinite(value):
+        return value
+
+    decimal_places = significant_figures - 1 - int(
+        np.floor(np.log10(abs(value)))
+    )
+    return round(value, decimal_places)
+
+
+def round_data_points_to_significant_figures(
+    dataset,
+    x_significant_figures,
+    y_significant_figures,
+):
+    if dataset.empty:
+        return dataset
+
+    dataset.iloc[:, 0] = dataset.iloc[:, 0].map(
+        lambda value: round_to_significant_figures(
+            value,
+            x_significant_figures,
+        )
+    )
+    dataset.iloc[:, 1] = dataset.iloc[:, 1].map(
+        lambda value: round_to_significant_figures(
+            value,
+            y_significant_figures,
+        )
+    )
+    return dataset.drop_duplicates(ignore_index=True)
+
+
+def display_interactive_data_graph(
+    dataset,
+    plot_type,
+    x_scale,
+    y_scale,
+    point_color,
+):
+    x_column, y_column = dataset.columns
+    chart = alt.Chart(dataset).encode(
+        x=alt.X(
+            field=x_column,
+            type="quantitative",
+            title=x_column,
+            scale=alt.Scale(
+                type="log" if x_scale == "Logarithmic" else "linear"
+            ),
+        ),
+        y=alt.Y(
+            field=y_column,
+            type="quantitative",
+            title=y_column,
+            scale=alt.Scale(
+                type="log" if y_scale == "Logarithmic" else "linear"
+            ),
+        ),
+    )
+    points = chart.mark_point(
+        filled=True,
+        size=75,
+        color=point_color,
+    ).encode(
+        tooltip=[
+            alt.Tooltip(field=x_column, type="quantitative", title=x_column),
+            alt.Tooltip(field=y_column, type="quantitative", title=y_column),
+        ]
+    )
+    if plot_type == "Line":
+        line = chart.mark_line(color=point_color)
+        chart = line + points
+    else:
+        chart = points
+
+    st.altair_chart(
+        chart.properties(height=400),
+        use_container_width=True,
+    )
 
 
 def infer_axis_scale(ticks):
@@ -642,28 +725,28 @@ if uploaded_file is not None:
     st.subheader("Data point rounding")
     rounding_mode = st.selectbox(
         "Rounding precision",
-        ["Automatic", "Manual decimal places"],
+        ["Automatic", "Manual significant figures"],
     )
-    x_manual_decimals = y_manual_decimals = None
-    if rounding_mode == "Manual decimal places":
+    x_manual_significant_figures = y_manual_significant_figures = None
+    if rounding_mode == "Manual significant figures":
         x_rounding, y_rounding = st.columns(2)
         with x_rounding:
-            x_manual_decimals = st.number_input(
-                "X decimal places",
-                min_value=0,
-                max_value=10,
-                value=2,
+            x_manual_significant_figures = st.number_input(
+                "X significant figures",
+                min_value=1,
+                max_value=15,
+                value=4,
                 step=1,
-                key="x_manual_decimal_places",
+                key="x_manual_significant_figures",
             )
         with y_rounding:
-            y_manual_decimals = st.number_input(
-                "Y decimal places",
-                min_value=0,
-                max_value=10,
-                value=2,
+            y_manual_significant_figures = st.number_input(
+                "Y significant figures",
+                min_value=1,
+                max_value=15,
+                value=4,
                 step=1,
-                key="y_manual_decimal_places",
+                key="y_manual_significant_figures",
             )
     else:
         st.caption(
@@ -896,9 +979,12 @@ if uploaded_file is not None:
             bar_baseline=bar_baseline,
             line_point_count=line_point_count,
         )
-        if rounding_mode == "Manual decimal places":
-            x_decimals = int(x_manual_decimals)
-            y_decimals = int(y_manual_decimals)
+        if rounding_mode == "Manual significant figures":
+            dataset = round_data_points_to_significant_figures(
+                dataset,
+                int(x_manual_significant_figures),
+                int(y_manual_significant_figures),
+            )
         elif calibration_method == "Automatic OCR":
             x_decimals = max(
                 0,
@@ -910,15 +996,25 @@ if uploaded_file is not None:
             )
         else:
             x_decimals = y_decimals = None
-        dataset = round_data_points(
-            dataset,
-            x_decimals,
-            y_decimals,
-        )
+        if rounding_mode == "Automatic":
+            dataset = round_data_points(
+                dataset,
+                x_decimals,
+                y_decimals,
+            )
 
         if dataset.empty:
             st.warning("No matching data pixels found inside the selected bounds.")
         else:
+            st.subheader("Interactive graph of extracted data")
+            st.caption("Hover over a point to see its X and Y values.")
+            display_interactive_data_graph(
+                dataset,
+                plot_type,
+                x_scale,
+                y_scale,
+                selected_color,
+            )
             if st.button("Review dataset before adding"):
                 st.session_state.pending_dataset = {
                     "name": dataset_name.strip(),
